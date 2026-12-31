@@ -1,7 +1,7 @@
 From 18a8c1ffb757ff67b28a0649d113cdf5db1bbda8 Mon Sep 17 00:00:00 2001
 From: PalmForge <palmforge@local>
 Date: Fri, 1 Jan 2027 01:05:58 +0800
-Subject: [PATCH 1/3] feat: add PalmForge clipboard sync service
+Subject: [PATCH 1/4] feat: add PalmForge clipboard sync service
 
 Adds a text-only clipboard bridge for the PalmForge Windows host: settings for host/port/auto-discovery, a foreground sync service with notification and stop action, phone clipboard listening, host polling with loop suppression, and LAN UDP V2 discovery. Also trims unused plugin modules and pins local NDK/CMake versions for this fork.
 ---
@@ -1089,7 +1089,7 @@ index 7744dd6..270f4a6 100644
 From 462eb278d376230d9ebba682d29fec13560dcf6e Mon Sep 17 00:00:00 2001
 From: PalmForge <palmforge@local>
 Date: Fri, 1 Jan 2027 01:08:14 +0800
-Subject: [PATCH 2/3] fix: ensure clipboard sync after IME is woken
+Subject: [PATCH 2/4] fix: ensure clipboard sync after IME is woken
 
 When Android restarts the input method after reboot or process death, make sure the clipboard sync service is started again when the keyboard window is shown.
 ---
@@ -1144,7 +1144,7 @@ index 286c4f3..8370715 100644
 From dbac9ae1d48b1fa6441df6fd5b756524b7985171 Mon Sep 17 00:00:00 2001
 From: PalmForge <palmforge@local>
 Date: Fri, 1 Jan 2027 01:09:49 +0800
-Subject: [PATCH 3/3] docs: record final clipboard-sync fork build
+Subject: [PATCH 3/4] docs: record final clipboard-sync fork build
 
 ---
  PALMFORGE.md | 7 ++++++-
@@ -1179,6 +1179,915 @@ index 35a51a6..efc9d13 100644
  ## Enabling
  
  1. Install the APK.  On MIUI, `adb install -r --no-streaming <apk>` was needed;
+-- 
+2.56.1.windows.2
+
+From 7f1ce3524ec143c7bbb425c9e4eb61ad5354c33b Mon Sep 17 00:00:00 2001
+From: PalmForge <palmforge@local>
+Date: Fri, 1 Jan 2027 01:25:12 +0800
+Subject: [PATCH 4/4] feat: sync clipboard images and hide status when
+ connected
+
+Adds PNG image clipboard transfer (phone content URIs to host, host images to a FileProvider URI), 48 KiB chunks, loop suppression and size/dimension caps. The foreground status notification now disappears after a successful host connection and comes back on disconnect/retry; the service is demoted to a started background service while connected.
+---
+ PALMFORGE.md                                  |  33 +-
+ app/src/main/AndroidManifest.xml              |  10 +
+ .../PalmForgeClipboardCoordinator.kt          |  16 +-
+ .../palmforge/PalmForgeClipboardService.kt    | 132 ++++++-
+ .../palmforge/PalmForgeClipboardSync.kt       | 366 ++++++++++++++++--
+ app/src/main/res/values-zh-rCN/strings.xml    |   1 +
+ app/src/main/res/values/strings.xml           |   1 +
+ .../res/xml/palmforge_clipboard_paths.xml     |   6 +
+ 8 files changed, 504 insertions(+), 61 deletions(-)
+ create mode 100644 app/src/main/res/xml/palmforge_clipboard_paths.xml
+
+diff --git a/PALMFORGE.md b/PALMFORGE.md
+index efc9d13..6b33657 100644
+--- a/PALMFORGE.md
++++ b/PALMFORGE.md
+@@ -17,15 +17,27 @@ PalmForge files carry the same license and SPDX headers.
+   notification and a Stop action.  It holds one connection to the PalmForge
+   host and keeps working while another app is in front, as long as this fork is
+   the system's current input method.
+-- A text-only sync worker (`PalmForgeClipboardSync`) that:
++- A clipboard sync worker (`PalmForgeClipboardSync`) that:
+   - sends phone clipboard changes to the host immediately when Fcitx is the
+     current keyboard;
+   - polls the host every 500 ms for PC clipboard changes;
+   - suppresses echoes with a last-known-value cache on both directions;
+   - discovers `PALMFORGE_DISCOVER_V2` hosts on UDP 47801 when the host field is
+     blank, otherwise connects to the configured host/port.
++- Image clipboard sync in the same worker:
++  - phone images (content URIs from the clipboard) are decoded with
++    `ImageDecoder`, scaled to at most 3072 px on the long edge, and sent as PNG;
++  - host images are requested as PNG, written to the app cache and exposed to
++    clipboard readers through a `FileProvider` content URI;
++  - images are limited to 12 MiB PNG and sent in 48 KiB raw chunks (base64 on
++    the wire).
+ - The sync service is also ensured when the IME window is shown, so Android can
+   bring it back after the app process was evicted or the phone rebooted.
++- Notification behaviour: the foreground status notification is shown while
++  searching, connecting or reconnecting. Once the TCP handshake with the host
++  succeeds, it is removed and the service continues as a normal started
++  background service. If the link drops, the notification is shown again while
++  reconnecting and disappears again after the next successful handshake.
+ - A `text` preference helper and `Text` preference UI for the host field.
+ - Debug-build label changed to `PalmForge IME (Fcitx5)`; the package remains
+   `org.fcitx.fcitx5.android.debug` and is installed separately from an official
+@@ -44,11 +56,20 @@ HELLO_CLIP PalmForgeIME  -> OK / NO
+ PING                     -> PONG
+ GET                      -> CLIP <hex UTF-8> / CLIP EMPTY / ERR ...
+ SET <hex UTF-8>          -> OK / ERR ...
++IMG_BEGIN <len>          -> IMG_READY / ERR CLIP_TOO_LARGE
++IMG_CHUNK <base64> ...   (phone -> host, then IMG_END -> OK / ERR)
+ ```
+ 
+-Only plain text up to 64 KiB is accepted.  The host reads/writes the Windows
+-clipboard as `CF_UNICODETEXT`.  This is an unauthenticated plaintext LAN
+-prototype; enable it only on trusted networks.
++For the host -> phone direction, a `GET` response is either `CLIP <hex>`,
++`CLIP EMPTY`, `ERR ...`, or `IMG_BEGIN <len>` followed by `IMG_CHUNK` lines and
++`IMG_END` (the phone does not need to send another request).  Text is limited to
++64 KiB UTF-8; images are PNG up to 12 MiB.  On Windows the host reads
++`CF_UNICODETEXT` or `PNG`/`CF_DIB` (images are stored as 24-bit `CF_DIB` plus the
++original PNG format for lossless round trips).  Wallpaper-scale photos may be
++re-encoded to PNG on the phone and proportionally reduced to 3072 px.
++This is an unauthenticated plaintext LAN prototype; enable it only on trusted
++networks.  Whether an Android app can paste a synced image into a text field is
++up to that app; the system and receiver decide, not this IME.
+ 
+ ## Local build modifications
+ 
+@@ -94,8 +115,8 @@ app/build/outputs/apk/debug/org.fcitx.fcitx5.android-<git-short-hash>-arm64-v8a-
+ 
+ The APK is copied to `dist/palmforge-fcitx5-ime.apk` in the PalmForge repo.
+ 
+-The installed build used here reports `versionName=462eb27` (the code commit
+-that contains the clipboard service and the IME-window service check).
++The APK name includes the current git short hash; installed builds can be
++checked with `adb shell dumpsys package org.fcitx.fcitx5.android.debug`.
+ 
+ ## Enabling
+ 
+diff --git a/app/src/main/AndroidManifest.xml b/app/src/main/AndroidManifest.xml
+index 13f0bf4..03eaa7d 100644
+--- a/app/src/main/AndroidManifest.xml
++++ b/app/src/main/AndroidManifest.xml
+@@ -155,6 +155,16 @@
+             android:exported="false"
+             android:foregroundServiceType="connectedDevice" />
+ 
++        <provider
++            android:name="androidx.core.content.FileProvider"
++            android:authorities="${applicationId}.palmforge.clipboard"
++            android:exported="false"
++            android:grantUriPermissions="true">
++            <meta-data
++                android:name="android.support.FILE_PROVIDER_PATHS"
++                android:resource="@xml/palmforge_clipboard_paths" />
++        </provider>
++
+         <provider
+             android:name=".provider.FcitxDataProvider"
+             android:authorities="${applicationId}.provider"
+diff --git a/app/src/main/java/org/fcitx/fcitx5/android/data/clipboard/palmforge/PalmForgeClipboardCoordinator.kt b/app/src/main/java/org/fcitx/fcitx5/android/data/clipboard/palmforge/PalmForgeClipboardCoordinator.kt
+index 36a9ec2..1b97f1f 100644
+--- a/app/src/main/java/org/fcitx/fcitx5/android/data/clipboard/palmforge/PalmForgeClipboardCoordinator.kt
++++ b/app/src/main/java/org/fcitx/fcitx5/android/data/clipboard/palmforge/PalmForgeClipboardCoordinator.kt
+@@ -75,7 +75,9 @@ object PalmForgeClipboardCoordinator {
+      */
+     fun ensureStarted() {
+         if (!initialized) return
+-        if (prefs.palmforgeSyncEnabled.getValue()) startService()
++        if (prefs.palmforgeSyncEnabled.getValue() && !PalmForgeClipboardService.isAlive) {
++            startService()
++        }
+     }
+ 
+     private fun scheduleRestart() {
+@@ -88,10 +90,14 @@ object PalmForgeClipboardCoordinator {
+     private fun startService() {
+         if (!::appContext.isInitialized) return
+         try {
+-            ContextCompat.startForegroundService(
+-                appContext,
+-                Intent(appContext, PalmForgeClipboardService::class.java)
+-            )
++            val intent = Intent(appContext, PalmForgeClipboardService::class.java)
++            if (PalmForgeClipboardService.isAlive) {
++                // A known running service may already be connected with its
++                // notification hidden.  Do not request foreground promotion.
++                appContext.startService(intent)
++            } else {
++                ContextCompat.startForegroundService(appContext, intent)
++            }
+         } catch (e: Exception) {
+             // Background foreground-service starts can be refused on newer Android
+             // versions. The settings UI path (foreground app) always works.
+diff --git a/app/src/main/java/org/fcitx/fcitx5/android/data/clipboard/palmforge/PalmForgeClipboardService.kt b/app/src/main/java/org/fcitx/fcitx5/android/data/clipboard/palmforge/PalmForgeClipboardService.kt
+index 35831dd..04111d8 100644
+--- a/app/src/main/java/org/fcitx/fcitx5/android/data/clipboard/palmforge/PalmForgeClipboardService.kt
++++ b/app/src/main/java/org/fcitx/fcitx5/android/data/clipboard/palmforge/PalmForgeClipboardService.kt
+@@ -4,9 +4,9 @@
+  */
+ package org.fcitx.fcitx5.android.data.clipboard.palmforge
+ 
++import android.app.Notification
+ import android.app.NotificationChannel
+ import android.app.NotificationManager
+-import android.app.Notification
+ import android.app.PendingIntent
+ import android.app.Service
+ import android.content.Intent
+@@ -23,16 +23,25 @@ import timber.log.Timber
+ 
+ /**
+  * Keeps the PalmForge clipboard connection alive while Fcitx is the default IME.
+- * The visible notification doubles as the opt-out control for background access.
++ *
++ * While searching/connecting or after a disconnect, this service is a
++ * foreground service with a status notification. Once the host handshake
++ * succeeds, the notification is removed and the service continues as a normal
++ * started service (kept alive by the default-IME process). If the link drops,
++ * the notification is shown again until the connection is restored.
+  */
+ class PalmForgeClipboardService : Service() {
+     private val handler = Handler(Looper.getMainLooper())
+     private var worker: PalmForgeClipboardSync? = null
+     private lateinit var prefs: AppPrefs.Clipboard
+     private lateinit var notificationManager: NotificationManager
++    private var connected = false
++    private var foreground = false
++    private var lastStatus: String? = null
+ 
+     override fun onCreate() {
+         super.onCreate()
++        isAlive = true
+         prefs = AppPrefs.getInstance().clipboard
+         notificationManager = getSystemService(NotificationManager::class.java)
+         createNotificationChannel()
+@@ -47,21 +56,34 @@ class PalmForgeClipboardService : Service() {
+             stopSelf()
+             return START_NOT_STICKY
+         }
+-        startAsForeground(getString(R.string.palmforge_clipboard_sync_starting))
+         if (worker == null) {
+-            val sync = PalmForgeClipboardSync(applicationContext) { status ->
+-                handler.post {
+-                    if (worker != null) updateNotification(status)
++            connected = false
++            showNotification(getString(R.string.palmforge_clipboard_sync_starting))
++            val sync = PalmForgeClipboardSync(
++                applicationContext,
++                onStatus = { status ->
++                    handler.post {
++                        if (worker != null) updateNotification(status)
++                    }
++                },
++                onConnectionChanged = { connectedNow ->
++                    handler.post {
++                        if (worker != null) handleConnectionChanged(connectedNow)
++                    }
+                 }
+-            }
++            )
+             worker = sync
+             sync.start()
++        } else if (!connected) {
++            updateNotification(getString(R.string.palmforge_clipboard_sync_searching))
+         }
+         return START_STICKY
+     }
+ 
+     override fun onDestroy() {
++        isAlive = false
+         stopSync()
++        removeNotification()
+         super.onDestroy()
+     }
+ 
+@@ -70,28 +92,61 @@ class PalmForgeClipboardService : Service() {
+     private fun stopSync() {
+         worker?.stop()
+         worker = null
++        connected = false
+     }
+ 
+-    private fun startAsForeground(status: String) {
+-        lastStatus = status
+-        val notification = buildNotification(status)
+-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
++    private fun handleConnectionChanged(connectedNow: Boolean) {
++        connected = connectedNow
++        if (connectedNow) {
++            // The user wants the notification to disappear once the host is
++            // actually connected. Demote to a background started service while
++            // keeping the sync worker alive; the default-IME process usually
++            // keeps this service running.
++            removeNotification()
++        } else {
++            lastStatus = null
++            updateNotification(getString(R.string.palmforge_clipboard_sync_retrying))
++            ensureNotificationVisible()
++        }
++    }
++
++    private fun ensureNotificationVisible() {
++        if (connected) return
++        val notification = buildNotification(
++            lastStatus ?: getString(R.string.palmforge_clipboard_sync_retrying)
++        )
++        if (foreground) {
+             try {
+-                startForeground(
+-                    NOTIFICATION_ID,
+-                    notification,
+-                    ServiceInfo.FOREGROUND_SERVICE_TYPE_CONNECTED_DEVICE
+-                )
++                notificationManager.notify(NOTIFICATION_ID, notification)
+             } catch (e: Exception) {
+-                Timber.w(e, "connectedDevice foreground type failed; using basic foreground service")
+-                startForeground(NOTIFICATION_ID, notification)
++                Timber.w(e, "Unable to update PalmForge clipboard notification")
++            }
++            return
++        }
++        try {
++            startForegroundCompat(notification)
++            foreground = true
++        } catch (e: Exception) {
++            // A background service may not be allowed to be promoted again on
++            // newer Android versions. Post a normal status notification instead
++            // and retry promotion the next time the IME is shown.
++            Timber.w(e, "Unable to promote PalmForge clipboard service; posting normal notification")
++            foreground = false
++            try {
++                notificationManager.notify(NOTIFICATION_ID, notification)
++            } catch (postError: Exception) {
++                Timber.w(postError, "Unable to post PalmForge clipboard notification")
+             }
+-        } else {
+-            startForeground(NOTIFICATION_ID, notification)
+         }
+     }
+ 
++    private fun showNotification(status: String) {
++        lastStatus = status
++        ensureNotificationVisible()
++    }
++
+     private fun updateNotification(status: String) {
++        if (connected) return
+         if (status == lastStatus) return
+         lastStatus = status
+         try {
+@@ -99,9 +154,40 @@ class PalmForgeClipboardService : Service() {
+         } catch (e: Exception) {
+             Timber.w(e, "Unable to update PalmForge clipboard notification")
+         }
++        if (!foreground) ensureNotificationVisible()
+     }
+ 
+-    private var lastStatus: String? = null
++    private fun removeNotification() {
++        try {
++            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
++                stopForeground(STOP_FOREGROUND_REMOVE)
++            } else {
++                @Suppress("DEPRECATION")
++                stopForeground(true)
++            }
++            foreground = false
++            lastStatus = null
++            notificationManager.cancel(NOTIFICATION_ID)
++        } catch (e: Exception) {
++            Timber.w(e, "Unable to remove PalmForge clipboard notification")
++        }
++    }
++
++    private fun startForegroundCompat(notification: Notification) {
++        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
++            try {
++                startForeground(
++                    NOTIFICATION_ID,
++                    notification,
++                    ServiceInfo.FOREGROUND_SERVICE_TYPE_CONNECTED_DEVICE
++                )
++                return
++            } catch (e: Exception) {
++                Timber.w(e, "connectedDevice foreground type failed; using basic foreground service")
++            }
++        }
++        startForeground(NOTIFICATION_ID, notification)
++    }
+ 
+     private fun buildNotification(status: String): Notification {
+         val stopIntent = Intent(this, PalmForgeClipboardService::class.java).setAction(ACTION_STOP)
+@@ -149,6 +235,10 @@ class PalmForgeClipboardService : Service() {
+     }
+ 
+     companion object {
++        @Volatile
++        var isAlive: Boolean = false
++            private set
++
+         private const val CHANNEL_ID = "palmforge_clipboard_sync"
+         private const val NOTIFICATION_ID = 47802
+         private const val ACTION_STOP =
+diff --git a/app/src/main/java/org/fcitx/fcitx5/android/data/clipboard/palmforge/PalmForgeClipboardSync.kt b/app/src/main/java/org/fcitx/fcitx5/android/data/clipboard/palmforge/PalmForgeClipboardSync.kt
+index aef31b3..bc54dc0 100644
+--- a/app/src/main/java/org/fcitx/fcitx5/android/data/clipboard/palmforge/PalmForgeClipboardSync.kt
++++ b/app/src/main/java/org/fcitx/fcitx5/android/data/clipboard/palmforge/PalmForgeClipboardSync.kt
+@@ -7,16 +7,25 @@ package org.fcitx.fcitx5.android.data.clipboard.palmforge
+ import android.content.ClipData
+ import android.content.ClipboardManager
+ import android.content.Context
++import android.graphics.Bitmap
++import android.graphics.BitmapFactory
++import android.graphics.ImageDecoder
++import android.net.Uri
+ import android.os.Build
+ import android.os.Handler
+ import android.os.Looper
+ import android.os.SystemClock
+ import android.text.Html
++import android.util.Base64
++import androidx.core.content.FileProvider
++import org.fcitx.fcitx5.android.BuildConfig
+ import org.fcitx.fcitx5.android.R
+ import org.fcitx.fcitx5.android.data.prefs.AppPrefs
+ import timber.log.Timber
+ import java.io.BufferedReader
+ import java.io.BufferedWriter
++import java.io.ByteArrayOutputStream
++import java.io.File
+ import java.io.IOException
+ import java.io.InputStreamReader
+ import java.io.OutputStreamWriter
+@@ -27,24 +36,33 @@ import java.net.InetSocketAddress
+ import java.net.NetworkInterface
+ import java.net.Socket
+ import java.net.SocketTimeoutException
++import java.security.MessageDigest
+ import java.util.Collections
++import java.util.concurrent.ExecutorService
++import java.util.concurrent.Executors
++import java.util.concurrent.atomic.AtomicLong
+ import java.util.concurrent.atomic.AtomicReference
+ 
+ /**
+- * Text-only clipboard bridge to PalmForge's clipboard port.
++ * Text and image clipboard bridge to PalmForge's clipboard port.
+  *
+- * The protocol is strictly request/response (PalmForge host never pushes):
+- *   HELLO_CLIP <name> -> OK
+- *   GET               -> CLIP <hex> | CLIP EMPTY | ERR ...
+- *   SET <hex>         -> OK | ERR ...
++ * Text protocol (request/response):
++ *   HELLO_CLIP <name>  -> OK
++ *   GET                -> CLIP <hex> | CLIP EMPTY | ERR ...
++ *   SET <hex>          -> OK | ERR ...
+  *
+- * Phone-to-PC copies are sent as soon as the clipboard listener fires,
+- * PC-to-phone copies are fetched every 500 ms. A last-known-value cache on
+- * both sides prevents the two ends from bouncing the same text forever.
++ * Image protocol (PNG, chunked base64):
++ *   phone -> host: IMG_BEGIN <len> ; IMG_READY ; IMG_CHUNK <b64>... ; IMG_END ; OK/ERR
++ *   host -> phone: phone sends GET and receives IMG_BEGIN ; IMG_CHUNK... ; IMG_END
++ *
++ * A last-known-value cache on both sides prevents echo loops. The service is
++ * only useful while Fcitx is the current input method because Android restricts
++ * clipboard access to the focused app or the default IME.
+  */
+ class PalmForgeClipboardSync(
+     context: Context,
+-    private val onStatus: (String) -> Unit
++    private val onStatus: (String) -> Unit,
++    private val onConnectionChanged: (Boolean) -> Unit
+ ) {
+     private data class Target(val host: String, val port: Int)
+ 
+@@ -53,6 +71,11 @@ class PalmForgeClipboardSync(
+     private val mainHandler = Handler(Looper.getMainLooper())
+     private val prefs = AppPrefs.getInstance().clipboard
+     private val pendingPhoneText = AtomicReference<String?>(null)
++    private val pendingPhoneImage = AtomicReference<ByteArray?>(null)
++    private val clipboardGeneration = AtomicLong(0)
++    private val imageExecutor: ExecutorService = Executors.newSingleThreadExecutor { runnable ->
++        Thread(runnable, "PalmForgeClipboardImage").apply { isDaemon = true }
++    }
+ 
+     @Volatile
+     private var running = false
+@@ -63,6 +86,12 @@ class PalmForgeClipboardSync(
+     @Volatile
+     private var lastPcText: String? = null
+ 
++    @Volatile
++    private var lastPcImageHash: String? = null
++
++    @Volatile
++    private var lastRemoteImageUri: String? = null
++
+     private var listener: ClipboardManager.OnPrimaryClipChangedListener? = null
+     private var worker: Thread? = null
+ 
+@@ -107,8 +136,12 @@ class PalmForgeClipboardSync(
+         } catch (_: InterruptedException) {
+             Thread.currentThread().interrupt()
+         }
++        imageExecutor.shutdownNow()
+         pendingPhoneText.set(null)
++        pendingPhoneImage.set(null)
+         lastPcText = null
++        lastPcImageHash = null
++        lastRemoteImageUri = null
+     }
+ 
+     private fun onPhoneClipboardChanged() {
+@@ -121,16 +154,63 @@ class PalmForgeClipboardSync(
+         }
+         if (clip == null || clip.itemCount == 0) return
+         val item = clip.getItemAt(0) ?: return
++        val uri = item.uri
++        if (uri != null && uri.toString() == lastRemoteImageUri) return
++
+         val text = item.text?.toString()
+-            ?: item.htmlText?.toString()?.let { htmlToText(it) }
+-            ?: return
++        if (text != null) {
++            if (text == lastPcText) return
++            clipboardGeneration.incrementAndGet()
++            pendingPhoneImage.set(null)
++            queuePhoneText(text)
++            return
++        }
++
++        if (uri != null) {
++            val mime = try {
++                appContext.contentResolver.getType(uri)
++            } catch (_: Exception) {
++                null
++            } ?: clip.description.getMimeType(0)
++            if (mime?.startsWith("image/") == true) {
++                val generation = clipboardGeneration.incrementAndGet()
++                pendingPhoneText.set(null)
++                imageExecutor.execute {
++                    if (!running || clipboardGeneration.get() != generation) return@execute
++                    val png = try {
++                        encodeClipboardImage(uri)
++                    } catch (e: Exception) {
++                        Timber.w(e, "PalmForge image read failed")
++                        null
++                    }
++                    if (png == null) {
++                        if (running && clipboardGeneration.get() == generation) {
++                            onStatus(appContext.getString(R.string.palmforge_clipboard_image_failed))
++                        }
++                        return@execute
++                    }
++                    if (running && clipboardGeneration.get() == generation) {
++                        pendingPhoneImage.set(png)
++                    }
++                }
++                return
++            }
++        }
++
++        val html = item.htmlText?.toString() ?: return
++        val htmlText = htmlToText(html)
++        if (htmlText == lastPcText) return
++        clipboardGeneration.incrementAndGet()
++        pendingPhoneImage.set(null)
++        queuePhoneText(htmlText)
++    }
++
++    private fun queuePhoneText(text: String) {
+         if (text.isBlank() || text.contains('\u0000')) return
+-        val bytes = text.toByteArray(Charsets.UTF_8)
+-        if (bytes.size > MAX_TEXT_BYTES) {
++        if (text.toByteArray(Charsets.UTF_8).size > MAX_TEXT_BYTES) {
+             onStatus(appContext.getString(R.string.palmforge_clipboard_sync_too_large))
+             return
+         }
+-        if (text == lastPcText) return
+         pendingPhoneText.set(text)
+     }
+ 
+@@ -145,9 +225,60 @@ class PalmForgeClipboardSync(
+     @Suppress("DEPRECATION")
+     private fun legacyHtmlToText(html: String): String = Html.fromHtml(html).toString()
+ 
++    private fun encodeClipboardImage(uri: Uri): ByteArray? {
++        val bitmap = decodeBitmap(uri) ?: return null
++        try {
++            val output = ByteArrayOutputStream()
++            if (!bitmap.compress(Bitmap.CompressFormat.PNG, 100, output)) return null
++            val bytes = output.toByteArray()
++            return if (bytes.size <= MAX_IMAGE_BYTES) bytes else null
++        } finally {
++            bitmap.recycle()
++        }
++    }
++
++    private fun decodeBitmap(uri: Uri): Bitmap? {
++        return try {
++            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
++                val source = ImageDecoder.createSource(appContext.contentResolver, uri)
++                ImageDecoder.decodeBitmap(source) { decoder, info, _ ->
++                    decoder.allocator = ImageDecoder.ALLOCATOR_SOFTWARE
++                    val maxDimension = maxOf(info.size.width, info.size.height)
++                    if (maxDimension > MAX_IMAGE_DIMENSION) {
++                        val scale = MAX_IMAGE_DIMENSION.toFloat() / maxDimension
++                        decoder.setTargetSize(
++                            (info.size.width * scale).toInt().coerceAtLeast(1),
++                            (info.size.height * scale).toInt().coerceAtLeast(1)
++                        )
++                    }
++                }
++            } else {
++                val bounds = BitmapFactory.Options().apply {
++                    inJustDecodeBounds = true
++                    appContext.contentResolver.openInputStream(uri)?.use {
++                        BitmapFactory.decodeStream(it, null, this)
++                    }
++                }
++                if (bounds.outWidth <= 0 || bounds.outHeight <= 0) return null
++                var sample = 1
++                while (maxOf(bounds.outWidth, bounds.outHeight) / sample > MAX_IMAGE_DIMENSION) {
++                    sample *= 2
++                }
++                val options = BitmapFactory.Options().apply { inSampleSize = sample }
++                appContext.contentResolver.openInputStream(uri)?.use {
++                    BitmapFactory.decodeStream(it, null, options)
++                }
++            }
++        } catch (e: Exception) {
++            Timber.w(e, "PalmForge image decode failed")
++            null
++        }
++    }
++
+     private fun runLoop() {
+         var retryDelay = 500L
+         while (running) {
++            var sessionConnected = false
+             try {
+                 val target = resolveTarget()
+                 if (target == null) {
+@@ -170,7 +301,7 @@ class PalmForgeClipboardSync(
+                 socket = connection
+                 connection.tcpNoDelay = true
+                 connection.connect(InetSocketAddress(target.host, target.port), 5000)
+-                connection.soTimeout = 4000
++                connection.soTimeout = SOCKET_TIMEOUT_MS
+                 val writer = BufferedWriter(
+                     OutputStreamWriter(connection.getOutputStream(), Charsets.UTF_8)
+                 )
+@@ -185,7 +316,10 @@ class PalmForgeClipboardSync(
+                     throw IOException("PalmForge host rejected clipboard client: $greeting")
+                 }
+                 pendingPhoneText.set(null)
++                pendingPhoneImage.set(null)
+                 retryDelay = 500L
++                sessionConnected = true
++                onConnectionChanged(true)
+                 onStatus(
+                     appContext.getString(
+                         R.string.palmforge_clipboard_sync_connected,
+@@ -205,14 +339,20 @@ class PalmForgeClipboardSync(
+                             val reply = reader.readLine() ?: throw IOException("host disconnected")
+                             if (reply == "OK") {
+                                 lastPcText = phoneText
++                                lastPcImageHash = null
+                             } else {
+-                                Timber.w("PalmForge clipboard SET rejected: %s", reply)
+-                                onStatus(
+-                                    appContext.getString(
+-                                        R.string.palmforge_clipboard_sync_denied,
+-                                        reply
+-                                    )
+-                                )
++                                denied(reply)
++                            }
++                        }
++                        continue
++                    }
++                    val phoneImage = pendingPhoneImage.getAndSet(null)
++                    if (phoneImage != null) {
++                        val hash = sha256(phoneImage)
++                        if (hash != lastPcImageHash) {
++                            if (sendImage(connection, writer, reader, phoneImage)) {
++                                lastPcImageHash = hash
++                                lastPcText = null
+                             }
+                         }
+                         continue
+@@ -226,16 +366,40 @@ class PalmForgeClipboardSync(
+                         val reply = reader.readLine() ?: throw IOException("host disconnected")
+                         if (reply.startsWith("CLIP ")) {
+                             val payload = reply.substring(5)
+-                            if (payload != "EMPTY") {
++                            if (payload == "EMPTY") {
++                                lastPcText = null
++                                lastPcImageHash = null
++                            } else {
+                                 val bytes = decodeHex(payload)
+                                 if (bytes != null && bytes.size <= MAX_TEXT_BYTES) {
+                                     val text = String(bytes, Charsets.UTF_8)
+-                                    if (text.isNotBlank() &&
+-                                        !text.contains('\u0000') &&
+-                                        text != lastPcText
+-                                    ) {
+-                                        lastPcText = text
+-                                        mainHandler.post { applyRemoteText(text) }
++                                    if (text.isNotBlank() && !text.contains('\u0000')) {
++                                        lastPcImageHash = null
++                                        if (text != lastPcText) {
++                                            lastPcText = text
++                                            mainHandler.post { applyRemoteText(text) }
++                                        }
++                                    }
++                                }
++                            }
++                        } else if (reply.startsWith("IMG_BEGIN ")) {
++                            val png = readHostImage(reader, reply)
++                            if (png != null) {
++                                val hash = sha256(png)
++                                if (hash == lastPcImageHash) {
++                                    lastPcText = null
++                                } else {
++                                    lastPcImageHash = hash
++                                    lastPcText = null
++                                    val file = writeClipboardImageFile(png)
++                                    if (file != null) {
++                                        mainHandler.post { applyRemoteImage(file) }
++                                    } else {
++                                        onStatus(
++                                            appContext.getString(
++                                                R.string.palmforge_clipboard_image_failed
++                                            )
++                                        )
+                                     }
+                                 }
+                             }
+@@ -251,6 +415,10 @@ class PalmForgeClipboardSync(
+                     }
+                 }
+             } catch (e: Exception) {
++                if (sessionConnected) {
++                    sessionConnected = false
++                    if (running) onConnectionChanged(false)
++                }
+                 if (running) {
+                     Timber.w(e, "PalmForge clipboard connection error")
+                     onStatus(appContext.getString(R.string.palmforge_clipboard_sync_retrying))
+@@ -261,6 +429,10 @@ class PalmForgeClipboardSync(
+                 } catch (_: Exception) {
+                 }
+                 socket = null
++                if (sessionConnected) {
++                    sessionConnected = false
++                    if (running) onConnectionChanged(false)
++                }
+             }
+             if (running) {
+                 try {
+@@ -273,6 +445,92 @@ class PalmForgeClipboardSync(
+         }
+     }
+ 
++    private fun sendImage(
++        connection: Socket,
++        writer: BufferedWriter,
++        reader: BufferedReader,
++        png: ByteArray
++    ): Boolean {
++        writer.write("IMG_BEGIN ${png.size}")
++        writer.newLine()
++        writer.flush()
++        val ready = reader.readLine() ?: throw IOException("host disconnected")
++        if (ready != "IMG_READY") {
++            denied(ready)
++            return false
++        }
++        var offset = 0
++        while (offset < png.size) {
++            val length = minOf(IMAGE_CHUNK_BYTES, png.size - offset)
++            writer.write("IMG_CHUNK ")
++            writer.write(Base64.encodeToString(png, offset, length, Base64.NO_WRAP))
++            writer.newLine()
++            offset += length
++        }
++        writer.write("IMG_END")
++        writer.newLine()
++        writer.flush()
++        val reply = try {
++            connection.soTimeout = IMAGE_SOCKET_TIMEOUT_MS
++            reader.readLine()
++        } finally {
++            try {
++                connection.soTimeout = SOCKET_TIMEOUT_MS
++            } catch (_: Exception) {
++            }
++        } ?: throw IOException("host disconnected")
++        if (reply == "OK") return true
++        denied(reply)
++        return false
++    }
++
++    private fun readHostImage(reader: BufferedReader, firstLine: String): ByteArray? {
++        val expected = firstLine.removePrefix("IMG_BEGIN ").trim().toIntOrNull() ?: return null
++        var failed = expected !in 1..MAX_IMAGE_BYTES
++        var total = 0
++        val output = ByteArrayOutputStream()
++        try {
++            socket?.soTimeout = IMAGE_SOCKET_TIMEOUT_MS
++            while (true) {
++                val line = reader.readLine() ?: return null
++                if (line == "IMG_END") break
++                if (!line.startsWith("IMG_CHUNK ")) {
++                    failed = true
++                    continue
++                }
++                val chunk = try {
++                    Base64.decode(line.substring(10), Base64.DEFAULT)
++                } catch (_: Exception) {
++                    null
++                }
++                if (chunk == null) {
++                    failed = true
++                    continue
++                }
++                total += chunk.size
++                if (total > expected || total > MAX_IMAGE_BYTES) {
++                    failed = true
++                } else if (!failed) {
++                    output.write(chunk)
++                }
++            }
++        } finally {
++            try {
++                socket?.soTimeout = SOCKET_TIMEOUT_MS
++            } catch (_: Exception) {
++            }
++        }
++        if (failed || total != expected) return null
++        return output.toByteArray()
++    }
++
++    private fun denied(reply: String) {
++        Timber.w("PalmForge clipboard rejected: %s", reply)
++        onStatus(
++            appContext.getString(R.string.palmforge_clipboard_sync_denied, reply)
++        )
++    }
++
+     private fun applyRemoteText(text: String) {
+         if (!running) return
+         try {
+@@ -283,6 +541,38 @@ class PalmForgeClipboardSync(
+         }
+     }
+ 
++    private fun writeClipboardImageFile(png: ByteArray): File? {
++        return try {
++            val directory = File(appContext.cacheDir, CLIPBOARD_IMAGE_DIR)
++            if (!directory.exists() && !directory.mkdirs()) return null
++            val file = File(directory, "clip-${System.currentTimeMillis()}.png")
++            file.writeBytes(png)
++            directory.listFiles()
++                ?.sortedByDescending { it.lastModified() }
++                ?.drop(KEEP_CLIPBOARD_IMAGES)
++                ?.forEach { it.delete() }
++            file
++        } catch (e: Exception) {
++            Timber.w(e, "PalmForge image file write failed")
++            null
++        }
++    }
++
++    private fun applyRemoteImage(file: File) {
++        if (!running) return
++        try {
++            val authority = BuildConfig.APPLICATION_ID + ".palmforge.clipboard"
++            val uri = FileProvider.getUriForFile(appContext, authority, file)
++            lastRemoteImageUri = uri.toString()
++            clipboardManager.setPrimaryClip(
++                ClipData.newUri(appContext.contentResolver, "PalmForge image", uri)
++            )
++        } catch (e: Exception) {
++            Timber.w(e, "PalmForge image clipboard write failed")
++            onStatus(appContext.getString(R.string.palmforge_clipboard_sync_write_failed))
++        }
++    }
++
+     private fun resolveTarget(): Target? {
+         val configured = prefs.palmforgeSyncHost.getValue().trim()
+         if (configured.isNotEmpty()) {
+@@ -362,6 +652,13 @@ class PalmForgeClipboardSync(
+ 
+     companion object {
+         private const val MAX_TEXT_BYTES = 64 * 1024
++        private const val MAX_IMAGE_BYTES = 12 * 1024 * 1024
++        private const val MAX_IMAGE_DIMENSION = 3072
++        private const val CLIPBOARD_IMAGE_DIR = "palmforge-clipboard"
++        private const val KEEP_CLIPBOARD_IMAGES = 8
++        private const val IMAGE_CHUNK_BYTES = 48 * 1024
++        private const val SOCKET_TIMEOUT_MS = 4_000
++        private const val IMAGE_SOCKET_TIMEOUT_MS = 30_000
+         private const val DISCOVERY_PORT = 47801
+         private const val DISCOVERY_REQUEST = "PALMFORGE_DISCOVER_V2"
+         private const val DISCOVERY_RESPONSE_PREFIX = "PALMFORGE_HOST_V2"
+@@ -390,5 +687,16 @@ class PalmForgeClipboardSync(
+             }
+             return output
+         }
++
++        private fun sha256(bytes: ByteArray): String {
++            val digest = MessageDigest.getInstance("SHA-256").digest(bytes)
++            val output = StringBuilder(digest.size * 2)
++            for (byte in digest) {
++                val value = byte.toInt() and 0xff
++                output.append("0123456789abcdef"[value ushr 4])
++                output.append("0123456789abcdef"[value and 0x0f])
++            }
++            return output.toString()
++        }
+     }
+ }
+diff --git a/app/src/main/res/values-zh-rCN/strings.xml b/app/src/main/res/values-zh-rCN/strings.xml
+index 1dae68c..1a846e4 100644
+--- a/app/src/main/res/values-zh-rCN/strings.xml
++++ b/app/src/main/res/values-zh-rCN/strings.xml
+@@ -338,4 +338,5 @@
+     <string name="palmforge_clipboard_sync_denied">主机拒绝剪贴板：%1$s</string>
+     <string name="palmforge_clipboard_sync_too_large">剪贴板内容超过 64 KB，未同步</string>
+     <string name="palmforge_clipboard_sync_write_failed">写入手机剪贴板失败</string>
++    <string name="palmforge_clipboard_image_failed">无法读取剪贴板图片，或图片超过 12 MB</string>
+ </resources>
+diff --git a/app/src/main/res/values/strings.xml b/app/src/main/res/values/strings.xml
+index 854aee5..342f97d 100644
+--- a/app/src/main/res/values/strings.xml
++++ b/app/src/main/res/values/strings.xml
+@@ -338,4 +338,5 @@
+     <string name="palmforge_clipboard_sync_denied">Host rejected clipboard: %1$s</string>
+     <string name="palmforge_clipboard_sync_too_large">Clipboard exceeds 64 KB and was not synced</string>
+     <string name="palmforge_clipboard_sync_write_failed">Unable to write to the phone clipboard</string>
++    <string name="palmforge_clipboard_image_failed">Unable to read the clipboard image or it is larger than 12 MB</string>
+ </resources>
+diff --git a/app/src/main/res/xml/palmforge_clipboard_paths.xml b/app/src/main/res/xml/palmforge_clipboard_paths.xml
+new file mode 100644
+index 0000000..f78aac8
+--- /dev/null
++++ b/app/src/main/res/xml/palmforge_clipboard_paths.xml
+@@ -0,0 +1,6 @@
++<?xml version="1.0" encoding="utf-8"?>
++<paths xmlns:android="http://schemas.android.com/apk/res/android">
++    <cache-path
++        name="palmforge_clipboard"
++        path="palmforge-clipboard/" />
++</paths>
 -- 
 2.56.1.windows.2
 

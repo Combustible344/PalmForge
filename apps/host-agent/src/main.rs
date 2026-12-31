@@ -133,7 +133,8 @@ OPTIONS:
 
 The phone can auto-detect this host on the same LAN, or enter the printed IP and port
 manually. No pairing code. This is a local prototype: plaintext TCP, no authentication.
-Clipboard sync is plain text only and requires the companion Fcitx5 input method."
+Clipboard sync supports UTF-8 text up to 64 KiB and PNG images up to 12 MiB; it
+requires the companion Fcitx5 input method."
     );
 }
 
