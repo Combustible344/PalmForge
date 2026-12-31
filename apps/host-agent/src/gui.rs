@@ -1,4 +1,5 @@
 use crate::SharedUiState;
+use crate::startup;
 use std::ffi::c_void;
 use std::fs::{self, File};
 use std::io::{self, Cursor};
@@ -16,6 +17,7 @@ static STATUS_LABEL: AtomicIsize = AtomicIsize::new(0);
 static ADDRESS_LABEL: AtomicIsize = AtomicIsize::new(0);
 static DEVICE_LABEL: AtomicIsize = AtomicIsize::new(0);
 static INSTALL_HINT_LABEL: AtomicIsize = AtomicIsize::new(0);
+static AUTOSTART_CHECK: AtomicIsize = AtomicIsize::new(0);
 static MAIN_WINDOW: AtomicIsize = AtomicIsize::new(0);
 static TRAY_ICON: AtomicIsize = AtomicIsize::new(0);
 static TRAY_ADDED: AtomicBool = AtomicBool::new(false);
@@ -41,6 +43,7 @@ const SS_LEFT: u32 = 0x0000_0000;
 const SS_NOPREFIX: u32 = 0x0000_0080;
 const BS_PUSHBUTTON: u32 = 0x0000_0000;
 const BS_DEFPUSHBUTTON: u32 = 0x0000_0001;
+const BS_AUTOCHECKBOX: u32 = 0x0000_0003;
 
 const SW_SHOW: i32 = 5;
 const SW_HIDE: i32 = 0;
@@ -64,9 +67,13 @@ const MB_ICONINFORMATION: u32 = 0x0000_0040;
 const ID_INSTALL: usize = 1001;
 const ID_SOUND_SETTINGS: usize = 1002;
 const ID_EXIT: usize = 1003;
+const ID_AUTOSTART: usize = 1004;
 const ID_TRAY_OPEN: usize = 2001;
 const ID_TRAY_EXIT: usize = 2002;
 const TIMER_ID: usize = 1;
+const BM_GETCHECK: u32 = 0x00F0;
+const BM_SETCHECK: u32 = 0x00F1;
+const BST_CHECKED: usize = 1;
 
 const SM_CXICON: i32 = 11;
 const SM_CXSMICON: i32 = 49;
@@ -564,6 +571,78 @@ unsafe fn make_button(
     hwnd
 }
 
+unsafe fn make_checkbox(
+    instance: Hinstance,
+    parent: Hwnd,
+    text: &str,
+    id: usize,
+    x: i32,
+    y: i32,
+    width: i32,
+    height: i32,
+    font: Hfont,
+) -> Hwnd {
+    let class_name = wide("BUTTON");
+    let text = wide(text);
+    let hwnd = unsafe {
+        CreateWindowExW(
+            0,
+            class_name.as_ptr(),
+            text.as_ptr(),
+            WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_AUTOCHECKBOX,
+            x,
+            y,
+            width,
+            height,
+            parent,
+            id as Hmenu,
+            instance,
+            std::ptr::null_mut(),
+        )
+    };
+    if !hwnd.is_null() {
+        unsafe {
+            SendMessageW(hwnd, WM_SETFONT, font as usize, 1);
+        }
+    }
+    hwnd
+}
+
+fn checkbox_checked(handle: &AtomicIsize) -> bool {
+    let raw = handle.load(Ordering::Relaxed);
+    if raw == 0 {
+        return false;
+    }
+    unsafe { SendMessageW(raw as Hwnd, BM_GETCHECK, 0, 0) == BST_CHECKED as isize }
+}
+
+fn set_checkbox(handle: &AtomicIsize, checked: bool) {
+    let raw = handle.load(Ordering::Relaxed);
+    if raw == 0 {
+        return;
+    }
+    unsafe {
+        SendMessageW(
+            raw as Hwnd,
+            BM_SETCHECK,
+            if checked { BST_CHECKED } else { 0 },
+            0,
+        );
+    }
+}
+
+fn toggle_autostart(owner: Hwnd) {
+    let wanted = checkbox_checked(&AUTOSTART_CHECK);
+    if let Err(error) = startup::set_enabled(wanted) {
+        set_checkbox(&AUTOSTART_CHECK, startup::is_enabled());
+        unsafe {
+            message_box(owner, &error, "PalmForge", MB_OK | MB_ICONERROR);
+        }
+    } else {
+        set_checkbox(&AUTOSTART_CHECK, startup::is_enabled());
+    }
+}
+
 unsafe fn update_labels() {
     let Some(shared) = UI_STATE.get() else {
         return;
@@ -621,6 +700,9 @@ unsafe extern "system" fn window_proc(
         }
         WM_COMMAND => {
             let id = wparam & 0xFFFF;
+            if (wparam >> 16) != 0 {
+                return unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) };
+            }
             match id {
                 ID_INSTALL => {
                     unsafe {
@@ -638,6 +720,10 @@ unsafe extern "system" fn window_proc(
                     unsafe {
                         DestroyWindow(hwnd);
                     }
+                    0
+                }
+                ID_AUTOSTART => {
+                    toggle_autostart(hwnd);
                     0
                 }
                 _ => unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) },
@@ -808,6 +894,7 @@ fn launch_elevated(setup: &Path, directory: &Path) -> Result<(), String> {
 }
 
 pub fn run(ui: SharedUiState) -> Result<(), String> {
+    startup::refresh_if_enabled();
     let _ = UI_STATE.set(ui);
     unsafe {
         let _ = SetProcessDpiAwarenessContext(-4isize);
@@ -856,7 +943,7 @@ pub fn run(ui: SharedUiState) -> Result<(), String> {
             left: 0,
             top: 0,
             right: s(660),
-            bottom: s(540),
+            bottom: s(570),
         };
         AdjustWindowRectEx(&mut rect, style, 0, 0);
         let window_width = rect.right - rect.left;
@@ -1026,6 +1113,19 @@ pub fn run(ui: SharedUiState) -> Result<(), String> {
             s(22),
             font_small,
         );
+        let autostart = make_checkbox(
+            instance,
+            hwnd,
+            "开机自动启动（仅当前用户，取消勾选即移除）",
+            ID_AUTOSTART,
+            left,
+            s(510),
+            content_width,
+            s(26),
+            font_small,
+        );
+        AUTOSTART_CHECK.store(autostart as isize, Ordering::Relaxed);
+        set_checkbox(&AUTOSTART_CHECK, startup::is_enabled());
         let tray_icon = if app_icon_small.is_null() {
             app_icon_big
         } else {
