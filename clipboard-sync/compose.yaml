@@ -1,0 +1,10 @@
+services:
+  clipboard-broker:
+    build: .
+    container_name: palmforge-clipboard-broker
+    restart: unless-stopped
+    ports:
+      - "47810:47810"
+    volumes:
+      - ./data:/data
+

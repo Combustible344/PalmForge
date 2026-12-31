@@ -1,254 +1,40 @@
-//! Clipboard channel for the PalmForge input-method client.
+//! Win32 clipboard primitives and the event-driven clipboard listener.
 //!
-//! The input phone app owns TCP 47800. Clipboard sync runs on its own TCP port
-//! (default 47802) so the phone's default input method can stay connected while
-//! the existing PalmForge app keeps the normal input session open.
-//!
-//! Text is sent as one hex line. Images are sent as chunked PNG:
-//!   IMG_BEGIN <byteLength>
-//!   IMG_CHUNK <base64>      (48 KiB raw per chunk)
-//!   IMG_END
+//! Reading follows the same priority as PalmForge's earlier clipboard bridge:
+//! text first, then an image supplied as `PNG` or `CF_DIB`.  Images are always
+//! normalized to PNG when they enter the container.
 
-use base64::{engine::general_purpose::STANDARD, Engine as _};
-use std::io::{self, BufRead, BufReader, Write};
-use std::net::{TcpListener, TcpStream};
-use std::thread;
-use std::time::Duration;
+use super::{handle_local_content, AgentShared};
 
-pub const MAX_TEXT_BYTES: usize = 64 * 1024;
-pub const MAX_IMAGE_BYTES: usize = 12 * 1024 * 1024;
-const IMAGE_CHUNK_BYTES: usize = 48 * 1024;
-const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
-
-pub enum ClipboardRead {
+#[derive(Debug)]
+pub(crate) enum ClipboardContent {
+    Empty,
     Text(String),
     Image(Vec<u8>),
-    Empty,
-    TooLarge,
-}
-
-/// Starts the clipboard TCP service. Port 0 disables the service.
-pub fn start_server(port: u16) {
-    if port == 0 {
-        println!("Clipboard: disabled");
-        return;
-    }
-    let listener = match TcpListener::bind(("0.0.0.0", port)) {
-        Ok(listener) => listener,
-        Err(error) => {
-            eprintln!(
-                "warning: cannot listen for clipboard sync on TCP port {port} ({error}); \
-                 input and microphone remain available."
-            );
-            return;
-        }
-    };
-    println!(
-        "Clipboard: TCP {port} (text + image sync for the companion input method)"
-    );
-    thread::spawn(move || loop {
-        match listener.accept() {
-            Ok((stream, peer)) => {
-                println!("[clipboard] client connected from {peer}");
-                if let Err(error) = handle_client(stream) {
-                    eprintln!("[clipboard] session error: {error}");
-                }
-                println!("[clipboard] client disconnected; ready for another IME client");
-            }
-            Err(error) => {
-                eprintln!("[clipboard] accept error: {error}");
-                thread::sleep(Duration::from_millis(200));
-            }
-        }
-    });
-}
-
-fn handle_client(stream: TcpStream) -> io::Result<()> {
-    stream.set_nodelay(true)?;
-    stream.set_read_timeout(Some(HANDSHAKE_TIMEOUT))?;
-
-    let mut writer = stream.try_clone()?;
-    let reader_stream = stream.try_clone()?;
-    reader_stream.set_read_timeout(Some(HANDSHAKE_TIMEOUT))?;
-    let mut reader = BufReader::new(reader_stream);
-
-    let mut hello = String::new();
-    if reader.read_line(&mut hello)? == 0 {
-        return Ok(());
-    }
-    let hello = hello.trim_end_matches(|character| character == '\r' || character == '\n');
-    let mut parts = hello.split_whitespace();
-    let command = parts.next().unwrap_or("");
-    let name = parts.next().unwrap_or("ime");
-    if command != "HELLO_CLIP" {
-        let _ = writer.write_all(b"NO\n");
-        let _ = writer.flush();
-        return Ok(());
-    }
-
-    writer.write_all(b"OK\n")?;
-    writer.flush()?;
-    reader.get_ref().set_read_timeout(None)?;
-    stream.set_read_timeout(None)?;
-    println!("[clipboard] paired with {name}");
-
-    loop {
-        let mut line = String::new();
-        let bytes_read = reader.read_line(&mut line)?;
-        if bytes_read == 0 {
-            break;
-        }
-        let line = line.trim_end_matches(|character| character == '\r' || character == '\n');
-        if line.is_empty() {
-            continue;
-        }
-        if line == "GET" {
-            write_get_response(&mut writer)?;
-            continue;
-        }
-        if let Some(remaining) = line.strip_prefix("IMG_BEGIN ") {
-            receive_image(&mut reader, &mut writer, remaining)?;
-            continue;
-        }
-        let reply = handle_command(line);
-        write_line(&mut writer, &reply)?;
-    }
-    Ok(())
-}
-
-fn write_line(writer: &mut TcpStream, line: &str) -> io::Result<()> {
-    writer.write_all(line.as_bytes())?;
-    writer.write_all(b"\n")?;
-    writer.flush()
-}
-
-fn write_get_response(writer: &mut TcpStream) -> io::Result<()> {
-    match read_clipboard() {
-        Ok(ClipboardRead::Text(text)) if text.len() <= MAX_TEXT_BYTES => write_line(
-            writer,
-            &format!("CLIP {}", encode_hex(text.as_bytes())),
-        ),
-        Ok(ClipboardRead::Text(_)) | Ok(ClipboardRead::TooLarge) => {
-            write_line(writer, "ERR CLIP_TOO_LARGE")
-        }
-        Ok(ClipboardRead::Image(png)) if png.len() <= MAX_IMAGE_BYTES => {
-            write_line(writer, &format!("IMG_BEGIN {}", png.len()))?;
-            for chunk in png.chunks(IMAGE_CHUNK_BYTES) {
-                writer.write_all(b"IMG_CHUNK ")?;
-                writer.write_all(STANDARD.encode(chunk).as_bytes())?;
-                writer.write_all(b"\n")?;
-            }
-            writer.write_all(b"IMG_END\n")?;
-            writer.flush()
-        }
-        Ok(ClipboardRead::Image(_)) => write_line(writer, "ERR CLIP_TOO_LARGE"),
-        Ok(ClipboardRead::Empty) => write_line(writer, "CLIP EMPTY"),
-        Err(_) => write_line(writer, "ERR CLIPBOARD"),
-    }
-}
-
-fn receive_image(
-    reader: &mut BufReader<TcpStream>,
-    writer: &mut TcpStream,
-    declared: &str,
-) -> io::Result<()> {
-    let expected = match declared.trim().parse::<usize>() {
-        Ok(value) if value > 0 && value <= MAX_IMAGE_BYTES => value,
-        _ => {
-            write_line(writer, "ERR CLIP_TOO_LARGE")?;
-            return Ok(());
-        }
-    };
-    write_line(writer, "IMG_READY")?;
-    let mut data = Vec::with_capacity(expected);
-    let mut failed = false;
-    loop {
-        let mut line = String::new();
-        if reader.read_line(&mut line)? == 0 {
-            return Ok(());
-        }
-        let line = line.trim_end_matches(|character| character == '\r' || character == '\n');
-        if line == "IMG_END" {
-            break;
-        }
-        if let Some(payload) = line.strip_prefix("IMG_CHUNK ") {
-            match STANDARD.decode(payload) {
-                Ok(chunk) => {
-                    if data.len().saturating_add(chunk.len()) > expected
-                        || data.len().saturating_add(chunk.len()) > MAX_IMAGE_BYTES
-                    {
-                        failed = true;
-                    } else {
-                        data.extend_from_slice(&chunk);
-                    }
-                }
-                Err(_) => failed = true,
-            }
-        } else {
-            failed = true;
-        }
-    }
-    if failed || data.len() != expected {
-        write_line(writer, "ERR BAD_IMAGE")?;
-        return Ok(());
-    }
-    match write_image(&data) {
-        Ok(()) => write_line(writer, "OK")?,
-        Err(_) => write_line(writer, "ERR CLIPBOARD")?,
-    }
-    Ok(())
-}
-
-/// Pure protocol core, kept separate so it can be unit-tested without touching
-/// the real Windows clipboard.
-fn handle_command(line: &str) -> String {
-    if line == "PING" {
-        return "PONG".to_string();
-    }
-    if let Some(hex) = line.strip_prefix("SET ") {
-        if hex.len() > MAX_TEXT_BYTES * 2 {
-            return "ERR CLIP_TOO_LARGE".to_string();
-        }
-        let bytes = match crate::decode_hex(hex) {
-            Ok(bytes) => bytes,
-            Err(_) => return "ERR BAD_HEX".to_string(),
-        };
-        if bytes.len() > MAX_TEXT_BYTES {
-            return "ERR CLIP_TOO_LARGE".to_string();
-        }
-        let text = match String::from_utf8(bytes) {
-            Ok(text) => text,
-            Err(_) => return "ERR BAD_TEXT".to_string(),
-        };
-        if text.contains('\0') {
-            return "ERR BAD_TEXT".to_string();
-        }
-        return match write_text(&text) {
-            Ok(()) => "OK".to_string(),
-            Err(_) => "ERR CLIPBOARD".to_string(),
-        };
-    }
-    "ERR UNKNOWN".to_string()
-}
-
-fn encode_hex(bytes: &[u8]) -> String {
-    const HEX: &[u8; 16] = b"0123456789abcdef";
-    let mut output = String::with_capacity(bytes.len() * 2);
-    for &byte in bytes {
-        output.push(HEX[(byte >> 4) as usize] as char);
-        output.push(HEX[(byte & 0x0f) as usize] as char);
-    }
-    output
 }
 
 #[cfg(windows)]
 mod platform {
-    use super::*;
-    use image::{DynamicImage, ImageFormat};
+    use super::{handle_local_content, AgentShared, ClipboardContent};
     use std::ffi::c_void;
-    use std::io::Cursor;
+    use std::io;
+    use std::mem::size_of;
     use std::ptr::{copy_nonoverlapping, null_mut};
+    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::sync::mpsc::Sender;
+    use std::sync::Arc;
+    use std::thread::{self, JoinHandle};
+    use std::time::Duration;
 
+    type Hwnd = *mut c_void;
+    type Hinstance = *mut c_void;
+    type Hicon = *mut c_void;
+    type Hcursor = *mut c_void;
+    type Hbrush = *mut c_void;
+    type Hmenu = *mut c_void;
+
+    const WM_CLOSE: u32 = 0x0010;
+    const WM_CLIPBOARDUPDATE: u32 = 0x031D;
     const CF_UNICODETEXT: u32 = 13;
     const CF_DIB: u32 = 8;
     const GMEM_MOVEABLE: u32 = 0x0002;
@@ -257,9 +43,69 @@ mod platform {
     const MAX_IMAGE_PIXELS: u64 = 40_000_000;
     const MAX_CLIPBOARD_BLOB_BYTES: usize = 256 * 1024 * 1024;
 
+    #[repr(C)]
+    struct Point {
+        x: i32,
+        y: i32,
+    }
+
+    #[repr(C)]
+    struct Msg {
+        hwnd: Hwnd,
+        message: u32,
+        wparam: usize,
+        lparam: isize,
+        time: u32,
+        pt: Point,
+        l_private: u32,
+    }
+
+    type WndProc = unsafe extern "system" fn(Hwnd, u32, usize, isize) -> isize;
+
+    #[repr(C)]
+    struct WndClassExW {
+        cb_size: u32,
+        style: u32,
+        lpfn_wnd_proc: Option<WndProc>,
+        cb_cls_extra: i32,
+        cb_wnd_extra: i32,
+        h_instance: Hinstance,
+        h_icon: Hicon,
+        h_cursor: Hcursor,
+        hbr_background: Hbrush,
+        lpsz_menu_name: *const u16,
+        lpsz_class_name: *const u16,
+        h_icon_sm: Hicon,
+    }
+
     #[link(name = "user32")]
     unsafe extern "system" {
-        fn OpenClipboard(hwnd: *mut c_void) -> i32;
+        fn RegisterClassExW(class: *const WndClassExW) -> u16;
+        fn UnregisterClassW(class_name: *const u16, instance: Hinstance) -> i32;
+        fn CreateWindowExW(
+            ex_style: u32,
+            class_name: *const u16,
+            window_name: *const u16,
+            style: u32,
+            x: i32,
+            y: i32,
+            width: i32,
+            height: i32,
+            parent: Hwnd,
+            menu: Hmenu,
+            instance: Hinstance,
+            param: *mut c_void,
+        ) -> Hwnd;
+        fn DefWindowProcW(hwnd: Hwnd, msg: u32, wparam: usize, lparam: isize) -> isize;
+        fn DestroyWindow(hwnd: Hwnd) -> i32;
+        fn GetMessageW(msg: *mut Msg, hwnd: Hwnd, min: u32, max: u32) -> i32;
+        fn TranslateMessage(msg: *const Msg) -> i32;
+        fn DispatchMessageW(msg: *const Msg) -> isize;
+        fn PostMessageW(hwnd: Hwnd, msg: u32, wparam: usize, lparam: isize) -> i32;
+        fn AddClipboardFormatListener(hwnd: Hwnd) -> i32;
+        fn RemoveClipboardFormatListener(hwnd: Hwnd) -> i32;
+        fn GetClipboardSequenceNumber() -> u32;
+        fn OpenClipboard(hwnd: Hwnd) -> i32;
         fn CloseClipboard() -> i32;
         fn EmptyClipboard() -> i32;
         fn SetClipboardData(format: u32, memory: *mut c_void) -> *mut c_void;
@@ -270,11 +116,25 @@ mod platform {
 
     #[link(name = "kernel32")]
     unsafe extern "system" {
+        fn GetModuleHandleW(module_name: *const u16) -> Hinstance;
         fn GlobalAlloc(flags: u32, bytes: usize) -> *mut c_void;
         fn GlobalLock(memory: *mut c_void) -> *mut c_void;
         fn GlobalUnlock(memory: *mut c_void) -> i32;
         fn GlobalFree(memory: *mut c_void) -> *mut c_void;
         fn GlobalSize(memory: *mut c_void) -> usize;
+    }
+
+    fn wide(text: &str) -> Vec<u16> {
+        text.encode_utf16().chain(std::iter::once(0)).collect()
+    }
+
+    unsafe extern "system" fn listener_window_proc(
+        hwnd: Hwnd,
+        msg: u32,
+        wparam: usize,
+        lparam: isize,
+    ) -> isize {
+        unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
     }
 
     struct ClipboardGuard;
@@ -289,8 +149,7 @@ mod platform {
 
     fn open_clipboard() -> Result<ClipboardGuard, String> {
         for attempt in 0..8 {
-            let opened = unsafe { OpenClipboard(null_mut()) };
-            if opened != 0 {
+            if unsafe { OpenClipboard(null_mut()) } != 0 {
                 return Ok(ClipboardGuard);
             }
             thread::sleep(Duration::from_millis(10 + attempt * 5));
@@ -302,55 +161,196 @@ mod platform {
         "PNG".encode_utf16().chain(std::iter::once(0)).collect()
     }
 
-    pub fn read_clipboard() -> Result<ClipboardRead, String> {
+    pub(crate) fn sequence_number() -> u32 {
+        unsafe { GetClipboardSequenceNumber() }
+    }
+
+    pub(crate) fn post_close(hwnd: isize) {
+        if hwnd != 0 {
+            unsafe {
+                PostMessageW(hwnd as Hwnd, WM_CLOSE, 0, 0);
+            }
+        }
+    }
+
+    pub(crate) fn spawn_listener(
+        shared: Arc<AgentShared>,
+        ready: Sender<Result<isize, String>>,
+    ) -> io::Result<JoinHandle<()>> {
+        thread::Builder::new()
+            .name("palmforge-clipboard-listener".into())
+            .spawn(move || listener_thread(shared, ready))
+    }
+
+    fn listener_thread(shared: Arc<AgentShared>, ready: Sender<Result<isize, String>>) {
+        static CLASS_COUNTER: AtomicU64 = AtomicU64::new(1);
+        let class_name = format!(
+            "PalmForgeClipboardListener{}",
+            CLASS_COUNTER.fetch_add(1, Ordering::Relaxed)
+        );
+        let class_wide = wide(&class_name);
+        let window_title = wide("PalmForge clipboard listener");
+        let instance = unsafe { GetModuleHandleW(null_mut()) };
+        let wnd_class = WndClassExW {
+            cb_size: size_of::<WndClassExW>() as u32,
+            style: 0,
+            lpfn_wnd_proc: Some(listener_window_proc),
+            cb_cls_extra: 0,
+            cb_wnd_extra: 0,
+            h_instance: instance,
+            h_icon: null_mut(),
+            h_cursor: null_mut(),
+            hbr_background: null_mut(),
+            lpsz_menu_name: null_mut(),
+            lpsz_class_name: class_wide.as_ptr(),
+            h_icon_sm: null_mut(),
+        };
+        if unsafe { RegisterClassExW(&wnd_class) } == 0 {
+            let _ = ready.send(Err(format!(
+                "注册剪贴板监听窗口失败：{}",
+                std::io::Error::last_os_error()
+            )));
+            return;
+        }
+        // HWND_MESSAGE is (HWND)-3; message-only windows receive clipboard
+        // notifications without creating a visible top-level window.
+        let hwnd = unsafe {
+            CreateWindowExW(
+                0,
+                class_wide.as_ptr(),
+                window_title.as_ptr(),
+                0,
+                0,
+                0,
+                0,
+                0,
+                (-3isize) as Hwnd,
+                null_mut(),
+                instance,
+                null_mut(),
+            )
+        };
+        if hwnd.is_null() {
+            let _ = ready.send(Err(format!(
+                "创建剪贴板监听窗口失败：{}",
+                std::io::Error::last_os_error()
+            )));
+            unsafe {
+                UnregisterClassW(class_wide.as_ptr(), instance);
+            }
+            return;
+        }
+        if unsafe { AddClipboardFormatListener(hwnd) } == 0 {
+            let _ = ready.send(Err(format!(
+                "注册剪贴板事件监听失败：{}",
+                std::io::Error::last_os_error()
+            )));
+            unsafe {
+                DestroyWindow(hwnd);
+                UnregisterClassW(class_wide.as_ptr(), instance);
+            }
+            return;
+        }
+
+        // Seed local history with whatever is already on the clipboard.  This
+        // runs before the network thread starts, so the initial hello includes
+        // the current pre-connection clipboard.
+        handle_clipboard_event(&shared, true);
+        let _ = ready.send(Ok(hwnd as isize));
+
+        let mut message: Msg = unsafe { std::mem::zeroed() };
+        loop {
+            if shared.stop.load(Ordering::SeqCst) {
+                break;
+            }
+            let result = unsafe { GetMessageW(&mut message, null_mut(), 0, 0) };
+            if result <= 0 {
+                break;
+            }
+            if message.message == WM_CLIPBOARDUPDATE {
+                handle_clipboard_event(&shared, false);
+                continue;
+            }
+            if message.message == WM_CLOSE {
+                break;
+            }
+            unsafe {
+                TranslateMessage(&message);
+                DispatchMessageW(&message);
+            }
+        }
+        unsafe {
+            RemoveClipboardFormatListener(hwnd);
+            DestroyWindow(hwnd);
+            UnregisterClassW(class_wide.as_ptr(), instance);
+        }
+    }
+
+    fn handle_clipboard_event(shared: &Arc<AgentShared>, seed: bool) {
+        // The same lock is held while applying a programmatic clipboard write,
+        // so the sequence number recorded there is guaranteed to be visible to
+        // this handler before it reads the current clipboard.
+        let _guard = shared
+            .clipboard_write_lock
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let sequence = sequence_number();
+        let suppressed = shared.suppressed_sequence.load(Ordering::SeqCst);
+        if suppressed != 0 && sequence == suppressed {
+            return;
+        }
+        let content = match read_clipboard() {
+            Ok(content) => content,
+            Err(error) => {
+                eprintln!("[clipboard-agent] cannot read Windows clipboard: {error}");
+                return;
+            }
+        };
+        drop(_guard);
+        handle_local_content(shared, content, seed);
+    }
+
+    fn read_clipboard() -> Result<ClipboardContent, String> {
         match read_text()? {
-            ClipboardRead::Empty => read_image(),
+            ClipboardContent::Empty => read_image(),
             other => Ok(other),
         }
     }
 
-    pub fn read_text() -> Result<ClipboardRead, String> {
+    fn read_text() -> Result<ClipboardContent, String> {
         let _guard = open_clipboard()?;
         unsafe {
             if IsClipboardFormatAvailable(CF_UNICODETEXT) == 0 {
-                return Ok(ClipboardRead::Empty);
+                return Ok(ClipboardContent::Empty);
             }
             let handle = GetClipboardData(CF_UNICODETEXT);
             if handle.is_null() {
-                return Ok(ClipboardRead::Empty);
+                return Ok(ClipboardContent::Empty);
             }
             let units = GlobalSize(handle) / 2;
             if units == 0 {
-                return Ok(ClipboardRead::Empty);
+                return Ok(ClipboardContent::Empty);
             }
             let pointer = GlobalLock(handle) as *const u16;
             if pointer.is_null() {
                 return Err("cannot lock clipboard text".to_string());
             }
-            let scan_limit = units.min(MAX_TEXT_BYTES + 1);
             let mut length = 0usize;
-            while length < scan_limit && *pointer.add(length) != 0 {
+            while length < units && *pointer.add(length) != 0 {
                 length += 1;
             }
-            let result = if length >= MAX_TEXT_BYTES + 1 {
-                ClipboardRead::TooLarge
-            } else if length == 0 {
-                ClipboardRead::Empty
+            let result = if length == 0 {
+                ClipboardContent::Empty
             } else {
                 let units = std::slice::from_raw_parts(pointer, length);
-                let text = String::from_utf16_lossy(units);
-                if text.len() > MAX_TEXT_BYTES {
-                    ClipboardRead::TooLarge
-                } else {
-                    ClipboardRead::Text(text)
-                }
+                ClipboardContent::Text(String::from_utf16_lossy(units))
             };
             GlobalUnlock(handle);
             Ok(result)
         }
     }
 
-    pub fn read_image() -> Result<ClipboardRead, String> {
+    fn read_image() -> Result<ClipboardContent, String> {
         let _guard = open_clipboard()?;
         unsafe {
             let png_format = RegisterClipboardFormatW(png_format_name().as_ptr());
@@ -359,11 +359,13 @@ mod platform {
                     if let Some(png) = trim_png(&blob) {
                         if let Some((width, height)) = png_dimensions(png) {
                             if dimensions_allowed(width, height)
-                                && png.len() <= MAX_IMAGE_BYTES
-                                && image::load_from_memory_with_format(png, ImageFormat::Png)
-                                    .is_ok()
+                                && image::load_from_memory_with_format(
+                                    png,
+                                    image::ImageFormat::Png,
+                                )
+                                .is_ok()
                             {
-                                return Ok(ClipboardRead::Image(png.to_vec()));
+                                return Ok(ClipboardContent::Image(png.to_vec()));
                             }
                         }
                     }
@@ -374,7 +376,7 @@ mod platform {
                     return image_from_dib(&dib);
                 }
             }
-            Ok(ClipboardRead::Empty)
+            Ok(ClipboardContent::Empty)
         }
     }
 
@@ -440,22 +442,18 @@ mod platform {
         Some((width, height))
     }
 
-    fn image_to_png(image: DynamicImage) -> Result<ClipboardRead, String> {
+    fn image_to_png(image: image::DynamicImage) -> Result<ClipboardContent, String> {
         if !dimensions_allowed(image.width(), image.height()) {
-            return Ok(ClipboardRead::TooLarge);
+            return Ok(ClipboardContent::Empty);
         }
         let mut output = Vec::new();
         image
-            .write_to(&mut Cursor::new(&mut output), ImageFormat::Png)
+            .write_to(&mut std::io::Cursor::new(&mut output), image::ImageFormat::Png)
             .map_err(|error| error.to_string())?;
-        if output.len() > MAX_IMAGE_BYTES {
-            Ok(ClipboardRead::TooLarge)
-        } else {
-            Ok(ClipboardRead::Image(output))
-        }
+        Ok(ClipboardContent::Image(output))
     }
 
-    fn image_from_dib(dib: &[u8]) -> Result<ClipboardRead, String> {
+    fn image_from_dib(dib: &[u8]) -> Result<ClipboardContent, String> {
         if dib.len() < 40 {
             return Err("DIB too short".to_string());
         }
@@ -471,7 +469,7 @@ mod platform {
         let width_u = width as u32;
         let height_u = height.unsigned_abs();
         if !dimensions_allowed(width_u, height_u) {
-            return Ok(ClipboardRead::TooLarge);
+            return Ok(ClipboardContent::Empty);
         }
         let bit_count = u16::from_le_bytes(dib[14..16].try_into().unwrap());
         if bit_count == 0 || bit_count > 32 {
@@ -510,7 +508,7 @@ mod platform {
         bmp.extend_from_slice(&[0u8; 4]);
         bmp.extend_from_slice(&(offset_bits as u32).to_le_bytes());
         bmp.extend_from_slice(dib);
-        let image = image::load_from_memory_with_format(&bmp, ImageFormat::Bmp)
+        let image = image::load_from_memory_with_format(&bmp, image::ImageFormat::Bmp)
             .map_err(|error| error.to_string())?;
         image_to_png(image)
     }
@@ -536,15 +534,12 @@ mod platform {
         }
     }
 
-    pub fn write_text(text: &str) -> Result<(), String> {
-        if text.len() > MAX_TEXT_BYTES {
-            return Err("text is too large".to_string());
-        }
+    pub(crate) fn write_text(text: &str) -> Result<(), String> {
         if text.contains('\0') {
             return Err("text contains NUL".to_string());
         }
         let wide: Vec<u16> = text.encode_utf16().chain(std::iter::once(0)).collect();
-        let bytes = wide.len() * std::mem::size_of::<u16>();
+        let bytes = wide.len() * size_of::<u16>();
         let _guard = open_clipboard()?;
         unsafe {
             if EmptyClipboard() == 0 {
@@ -569,12 +564,12 @@ mod platform {
         }
     }
 
-    pub fn write_image(png: &[u8]) -> Result<(), String> {
+    pub(crate) fn write_image(png: &[u8]) -> Result<(), String> {
         let (width, height) = png_dimensions(png).ok_or_else(|| "not a PNG".to_string())?;
         if !dimensions_allowed(width, height) {
             return Err("image dimensions are too large".to_string());
         }
-        let image = image::load_from_memory_with_format(png, ImageFormat::Png)
+        let image = image::load_from_memory_with_format(png, image::ImageFormat::Png)
             .map_err(|error| error.to_string())?;
         let rgba = image.to_rgba8();
         let width_usize = width as usize;
@@ -601,8 +596,7 @@ mod platform {
             let source_y = height_usize - 1 - y;
             let row_start = 40 + y * row_bytes;
             for x in 0..width_usize {
-                let [red, green, blue, _] =
-                    rgba.get_pixel(x as u32, source_y as u32).0;
+                let [red, green, blue, _] = rgba.get_pixel(x as u32, source_y as u32).0;
                 let index = row_start + x * 3;
                 dib[index] = blue;
                 dib[index + 1] = green;
@@ -618,56 +612,56 @@ mod platform {
             set_clipboard_blob(CF_DIB, &dib)?;
             let png_format = RegisterClipboardFormatW(png_format_name().as_ptr());
             if png_format != 0 {
-                // Keep the original PNG bytes too, for lossless alpha and exact
-                // phone-origin round trips. DIB alone is enough for most apps.
+                // Keep the original PNG bytes too for lossless alpha and exact
+                // image round trips.  CF_DIB alone works for most applications.
                 let _ = set_clipboard_blob(png_format, png);
             }
             Ok(())
         }
     }
+
 }
+
+#[cfg(windows)]
+pub(crate) use platform::{
+    post_close, sequence_number, spawn_listener, write_image, write_text,
+};
 
 #[cfg(not(windows))]
 mod platform {
-    use super::*;
+    use super::{AgentShared, ClipboardContent};
+    use std::io;
+    use std::sync::mpsc::Sender;
+    use std::sync::Arc;
+    use std::thread::{self, JoinHandle};
 
-    pub fn read_clipboard() -> Result<ClipboardRead, String> {
-        Ok(ClipboardRead::Empty)
+    pub(crate) fn sequence_number() -> u32 {
+        0
     }
 
-    pub fn read_image() -> Result<ClipboardRead, String> {
-        Ok(ClipboardRead::Empty)
+    pub(crate) fn post_close(_hwnd: isize) {}
+
+    pub(crate) fn write_text(_text: &str) -> Result<(), String> {
+        Err("clipboard sync is only available on Windows".into())
     }
 
-    pub fn write_text(_text: &str) -> Result<(), String> {
-        Err("clipboard sync is only available on Windows".to_string())
+    pub(crate) fn write_image(_png: &[u8]) -> Result<(), String> {
+        Err("clipboard sync is only available on Windows".into())
     }
 
-    pub fn write_image(_png: &[u8]) -> Result<(), String> {
-        Err("clipboard image sync is only available on Windows".to_string())
-    }
-}
-
-use platform::{read_clipboard, write_image, write_text};
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn hex_roundtrip_handles_unicode() {
-        let text = "你好 PalmForge\nline 2";
-        let hex = encode_hex(text.as_bytes());
-        let bytes = crate::decode_hex(&hex).expect("valid hex");
-        assert_eq!(String::from_utf8(bytes).unwrap(), text);
-    }
-
-    #[test]
-    fn malformed_clipboard_commands_are_rejected() {
-        assert_eq!(handle_command("XYZ"), "ERR UNKNOWN");
-        assert_eq!(handle_command("SET 0"), "ERR BAD_HEX");
-        assert_eq!(handle_command("SET 00"), "ERR BAD_TEXT");
-        let oversized = "SET ".to_string() + &"61".repeat(MAX_TEXT_BYTES + 1);
-        assert_eq!(handle_command(&oversized), "ERR CLIP_TOO_LARGE");
+    pub(crate) fn spawn_listener(
+        _shared: Arc<AgentShared>,
+        ready: Sender<Result<isize, String>>,
+    ) -> io::Result<JoinHandle<()>> {
+        thread::Builder::new().spawn(move || {
+            let _ = ready.send(Err(
+                "the clipboard listener is only available on Windows".into()
+            ));
+        })
     }
 }
+
+#[cfg(not(windows))]
+pub(crate) use platform::{
+    post_close, sequence_number, spawn_listener, write_image, write_text,
+};

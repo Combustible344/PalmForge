@@ -1,7 +1,7 @@
 #![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
 
 mod audio;
-mod clipboard;
+mod clipboard_runtime;
 mod gui;
 
 use std::collections::HashSet;
@@ -13,11 +13,9 @@ use std::time::Duration;
 
 const DEFAULT_PORT: u16 = 47800;
 const DEFAULT_DISCOVERY_PORT: u16 = 47801;
-const DEFAULT_CLIPBOARD_PORT: u16 = 47802;
 const DEFAULT_SENSITIVITY: f32 = 1.4;
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(15);
 const DISCOVERY_REQUEST: &[u8] = b"PALMFORGE_DISCOVER_V1";
-const DISCOVERY_REQUEST_V2: &[u8] = b"PALMFORGE_DISCOVER_V2";
 
 pub struct UiState {
     pub ip: String,
@@ -33,7 +31,6 @@ pub type SharedUiState = Arc<Mutex<UiState>>;
 struct Config {
     port: u16,
     discovery_port: u16,
-    clipboard_port: u16,
     sensitivity: f32,
     dry_run: bool,
     mic_device: Option<String>,
@@ -44,7 +41,6 @@ impl Config {
     fn parse() -> Result<Self, String> {
         let mut port = DEFAULT_PORT;
         let mut discovery_port = DEFAULT_DISCOVERY_PORT;
-        let mut clipboard_port = DEFAULT_CLIPBOARD_PORT;
         let mut sensitivity = DEFAULT_SENSITIVITY;
         let mut dry_run = false;
         let mut mic_device = None;
@@ -74,13 +70,6 @@ impl Config {
                         .parse()
                         .map_err(|_| "--discovery-port must be a number (0 disables it)")?;
                 }
-                "--clipboard-port" => {
-                    clipboard_port = args
-                        .next()
-                        .ok_or("--clipboard-port requires a value")?
-                        .parse()
-                        .map_err(|_| "--clipboard-port must be a number (0 disables it)")?;
-                }
                 "--dry-run" => dry_run = true,
                 "--headless" => headless = true,
                 "--mic-device" => {
@@ -101,7 +90,6 @@ impl Config {
         Ok(Self {
             port,
             discovery_port,
-            clipboard_port,
             sensitivity,
             dry_run,
             mic_device,
@@ -122,8 +110,6 @@ OPTIONS:
     --port <PORT>             TCP listen port (default: {DEFAULT_PORT})
     --discovery-port <PORT>   UDP LAN auto-discovery port (default: {DEFAULT_DISCOVERY_PORT};
                               0 disables discovery)
-    --clipboard-port <PORT>   TCP clipboard-sync port for the companion input method
-                              (default: {DEFAULT_CLIPBOARD_PORT}; 0 disables clipboard sync)
     --sensitivity <FACTOR>    Mouse movement multiplier (default: {DEFAULT_SENSITIVITY})
     --mic-device <NAME>       Phone-mic playback device substring (default: CABLE Input if found,
                               otherwise Windows default output)
@@ -133,8 +119,9 @@ OPTIONS:
 
 The phone can auto-detect this host on the same LAN, or enter the printed IP and port
 manually. No pairing code. This is a local prototype: plaintext TCP, no authentication.
-Clipboard sync supports UTF-8 text up to 64 KiB and PNG images up to 12 MiB; it
-requires the companion Fcitx5 input method."
+Clipboard sync is an optional independent module; configure its broker address,
+room and on/off switch from the host control window. Headless mode uses the saved
+clipboard settings from %LOCALAPPDATA%\\PalmForge\\host-settings.json."
     );
 }
 
@@ -167,14 +154,7 @@ fn discovery_reply(tcp_port: u16) -> String {
     format!("PALMFORGE_HOST_V1 {tcp_port} {}", local_host_name())
 }
 
-fn discovery_reply_v2(tcp_port: u16, clipboard_port: u16) -> String {
-    format!(
-        "PALMFORGE_HOST_V2 {tcp_port} {clipboard_port} {}",
-        local_host_name()
-    )
-}
-
-fn start_discovery(port: u16, tcp_port: u16, clipboard_port: u16) {
+fn start_discovery(port: u16, tcp_port: u16) {
     if port == 0 {
         println!("Discovery: disabled");
         return;
@@ -190,7 +170,6 @@ fn start_discovery(port: u16, tcp_port: u16, clipboard_port: u16) {
         }
     };
     let reply = discovery_reply(tcp_port);
-    let reply_v2 = discovery_reply_v2(tcp_port, clipboard_port);
     println!("Discovery: UDP {port} (LAN auto-detect enabled)");
     std::thread::spawn(move || {
         let mut buffer = [0u8; 256];
@@ -199,8 +178,6 @@ fn start_discovery(port: u16, tcp_port: u16, clipboard_port: u16) {
                 Ok((length, peer)) => {
                     if &buffer[..length] == DISCOVERY_REQUEST {
                         let _ = socket.send_to(reply.as_bytes(), peer);
-                    } else if &buffer[..length] == DISCOVERY_REQUEST_V2 {
-                        let _ = socket.send_to(reply_v2.as_bytes(), peer);
                     }
                 }
                 Err(err) => {
@@ -260,15 +237,9 @@ fn main() {
             config.discovery_port
         );
     }
-    if config.clipboard_port != 0 {
-        println!(
-            "For clipboard sync, allow TCP port {} for this program on Private networks.",
-            config.clipboard_port
-        );
-    }
     println!();
-    start_discovery(config.discovery_port, config.port, config.clipboard_port);
-    clipboard::start_server(config.clipboard_port);
+    start_discovery(config.discovery_port, config.port);
+    clipboard_runtime::init();
 
     let ui_state: SharedUiState = Arc::new(Mutex::new(UiState {
         ip: ip.clone(),
@@ -833,14 +804,4 @@ mod tests {
         assert!(!reply.contains('\n'));
     }
 
-    #[test]
-    fn clipboard_discovery_reply_advertises_both_ports() {
-        let reply = discovery_reply_v2(47800, 47802);
-        let parts: Vec<&str> = reply.splitn(4, ' ').collect();
-        assert_eq!(parts.len(), 4, "reply must be PREFIX PORT CLIP_PORT HOST");
-        assert_eq!(parts[0], "PALMFORGE_HOST_V2");
-        assert_eq!(parts[1], "47800");
-        assert_eq!(parts[2], "47802");
-        assert!(!parts[3].is_empty());
-    }
 }

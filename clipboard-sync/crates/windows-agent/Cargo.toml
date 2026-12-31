@@ -1,0 +1,20 @@
+[package]
+name = "palmforge-clipboard-agent"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+palmforge-clipboard-protocol = { path = "../protocol" }
+base64 = "0.22"
+image = { version = "0.25", default-features = false, features = ["png", "bmp"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+
+[lib]
+name = "palmforge_clipboard_agent"
+path = "src/lib.rs"
+
+[[bin]]
+name = "palmforge-clipboard-agent"
+path = "src/main.rs"
+

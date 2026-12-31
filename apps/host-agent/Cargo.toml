@@ -9,5 +9,6 @@ path = "src/main.rs"
 
 [dependencies]
 zip = { version = "9.10.1", default-features = false, features = ["deflate"] }
-base64 = "0.22"
-image = { version = "0.25", default-features = false, features = ["png", "bmp"] }
+palmforge-clipboard-agent = { path = "../../clipboard-sync/crates/windows-agent" }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
