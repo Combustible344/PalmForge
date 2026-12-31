@@ -1,0 +1,15 @@
+PalmForge bundles the unmodified VB-CABLE Driver Pack 46 archive:
+  VBCABLE_Driver_Pack46.zip
+  Downloaded from: https://download.vb-audio.com/Download_CABLE/VBCABLE_Driver_Pack46.zip
+  Vendor page:     https://vb-audio.com/Cable/
+  Author:          VB-Audio Software (Vincent Burel)
+
+The archive is embedded as-is in palmforge-host.exe. The control window extracts it
+to %TEMP%\PalmForge\VBCABLE_Driver_Pack46 and launches the official interactive
+installer (VBCABLE_Setup_x64.exe) elevated. PalmForge does not modify the package
+and does not perform a silent installation.
+
+The VB-CABLE readme.txt states that the package is donationware, that copying and
+distributing the package AS IS is allowed, and that integrating the package into
+another software installation procedure requires the author's agreement.
+See readme.txt inside the archive for the complete terms.
