@@ -3,6 +3,7 @@
 mod audio;
 mod gui;
 mod startup;
+mod theme;
 
 use std::collections::HashSet;
 use std::io::{self, BufRead, BufReader, Write};

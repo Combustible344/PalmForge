@@ -1,11 +1,12 @@
 use crate::SharedUiState;
 use crate::startup;
+use crate::theme;
 use std::ffi::c_void;
 use std::fs::{self, File};
 use std::io::{self, Cursor};
 use std::mem::size_of;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicUsize, Ordering};
 use std::sync::OnceLock;
 
 const VBCABLE_ZIP: &[u8] =
@@ -18,9 +19,13 @@ static ADDRESS_LABEL: AtomicIsize = AtomicIsize::new(0);
 static DEVICE_LABEL: AtomicIsize = AtomicIsize::new(0);
 static INSTALL_HINT_LABEL: AtomicIsize = AtomicIsize::new(0);
 static AUTOSTART_CHECK: AtomicIsize = AtomicIsize::new(0);
+static AUTOSTART_CHECKED: AtomicBool = AtomicBool::new(false);
 static MAIN_WINDOW: AtomicIsize = AtomicIsize::new(0);
 static TRAY_ICON: AtomicIsize = AtomicIsize::new(0);
 static TRAY_ADDED: AtomicBool = AtomicBool::new(false);
+static BACKGROUND_BRUSH: AtomicIsize = AtomicIsize::new(0);
+static EDIT_BRUSH: AtomicIsize = AtomicIsize::new(0);
+static DEFAULT_BUTTON_ID: AtomicUsize = AtomicUsize::new(0);
 
 type Hwnd = *mut c_void;
 type Hinstance = *mut c_void;
@@ -41,18 +46,20 @@ const WS_TABSTOP: u32 = 0x0001_0000;
 
 const SS_LEFT: u32 = 0x0000_0000;
 const SS_NOPREFIX: u32 = 0x0000_0080;
-const BS_PUSHBUTTON: u32 = 0x0000_0000;
-const BS_DEFPUSHBUTTON: u32 = 0x0000_0001;
-const BS_AUTOCHECKBOX: u32 = 0x0000_0003;
+const BS_OWNERDRAW: u32 = 0x0000_000B;
 
 const SW_SHOW: i32 = 5;
 const SW_HIDE: i32 = 0;
 const SW_RESTORE: i32 = 9;
 const WM_SETFONT: u32 = 0x0030;
+const WM_GETFONT: u32 = 0x0031;
+const WM_DRAWITEM: u32 = 0x002B;
+const WM_ERASEBKGND: u32 = 0x0014;
 const WM_COMMAND: u32 = 0x0111;
 const WM_TIMER: u32 = 0x0113;
 const WM_CLOSE: u32 = 0x0010;
 const WM_DESTROY: u32 = 0x0002;
+const WM_CTLCOLOREDIT: u32 = 0x0133;
 const WM_CTLCOLORSTATIC: u32 = 0x0138;
 const WM_NULL: u32 = 0x0000;
 const WM_LBUTTONUP: u32 = 0x0202;
@@ -71,9 +78,15 @@ const ID_AUTOSTART: usize = 1004;
 const ID_TRAY_OPEN: usize = 2001;
 const ID_TRAY_EXIT: usize = 2002;
 const TIMER_ID: usize = 1;
-const BM_GETCHECK: u32 = 0x00F0;
-const BM_SETCHECK: u32 = 0x00F1;
-const BST_CHECKED: usize = 1;
+
+const ODS_SELECTED: u32 = 0x0001;
+const ODS_DISABLED: u32 = 0x0004;
+const ODS_FOCUS: u32 = 0x0010;
+
+const DT_CENTER: u32 = 0x0000_0001;
+const DT_VCENTER: u32 = 0x0000_0004;
+const DT_SINGLELINE: u32 = 0x0000_0020;
+const DT_NOPREFIX: u32 = 0x0000_0800;
 
 const SM_CXICON: i32 = 11;
 const SM_CXSMICON: i32 = 49;
@@ -93,7 +106,6 @@ const MF_SEPARATOR: u32 = 0x0000_0800;
 const TPM_RIGHTBUTTON: u32 = 0x0002;
 const TPM_RETURNCMD: u32 = 0x0100;
 
-const COLOR_WINDOW: i32 = 5;
 const TRANSPARENT: i32 = 1;
 
 #[repr(C)]
@@ -114,11 +126,25 @@ struct Msg {
 }
 
 #[repr(C)]
+#[derive(Clone, Copy)]
 struct Rect {
     left: i32,
     top: i32,
     right: i32,
     bottom: i32,
+}
+
+#[repr(C)]
+struct DrawItemStruct {
+    ctl_type: u32,
+    ctl_id: u32,
+    item_id: u32,
+    item_action: u32,
+    item_state: u32,
+    hwnd_item: Hwnd,
+    hdc: Hdc,
+    rc_item: Rect,
+    item_data: usize,
 }
 
 #[repr(C)]
@@ -184,10 +210,10 @@ unsafe extern "system" {
     fn PostQuitMessage(exit_code: i32);
     fn SendMessageW(hwnd: Hwnd, msg: u32, wparam: usize, lparam: isize) -> isize;
     fn SetWindowTextW(hwnd: Hwnd, text: *const u16) -> i32;
+    fn GetWindowTextW(hwnd: Hwnd, text: *mut u16, max_count: i32) -> i32;
     fn SetTimer(hwnd: Hwnd, id: usize, elapse: u32, timer_proc: *const c_void) -> usize;
     fn LoadCursorW(instance: Hinstance, cursor_name: *const u16) -> Hcursor;
     fn LoadIconW(instance: Hinstance, icon_name: *const u16) -> Hicon;
-    fn GetSysColorBrush(index: i32) -> Hbrush;
     fn MessageBoxW(hwnd: Hwnd, text: *const u16, caption: *const u16, flags: u32) -> i32;
     fn DestroyWindow(hwnd: Hwnd) -> i32;
     fn SetProcessDpiAwarenessContext(value: isize) -> i32;
@@ -219,6 +245,10 @@ unsafe extern "system" {
     fn GetCursorPos(point: *mut Point) -> i32;
     fn SetForegroundWindow(hwnd: Hwnd) -> i32;
     fn PostMessageW(hwnd: Hwnd, msg: u32, wparam: usize, lparam: isize) -> i32;
+    fn GetClientRect(hwnd: Hwnd, rect: *mut Rect) -> i32;
+    fn FillRect(hdc: Hdc, rect: *const Rect, brush: Hbrush) -> i32;
+    fn FrameRect(hdc: Hdc, rect: *const Rect, brush: Hbrush) -> i32;
+    fn InvalidateRect(hwnd: Hwnd, rect: *const Rect, erase: i32) -> i32;
 }
 
 #[link(name = "kernel32")]
@@ -244,8 +274,22 @@ unsafe extern "system" {
         pitch_and_family: u32,
         face_name: *const u16,
     ) -> Hfont;
+    fn CreateSolidBrush(color: u32) -> Hbrush;
     fn DeleteObject(object: *mut c_void) -> i32;
+    fn SelectObject(hdc: Hdc, object: *mut c_void) -> *mut c_void;
     fn SetBkMode(hdc: Hdc, mode: i32) -> i32;
+    fn SetBkColor(hdc: Hdc, color: u32) -> u32;
+    fn SetTextColor(hdc: Hdc, color: u32) -> u32;
+    fn DrawTextW(
+        hdc: Hdc,
+        text: *const u16,
+        length: i32,
+        rect: *mut Rect,
+        format: u32,
+    ) -> i32;
+    fn CreatePen(style: i32, width: i32, color: u32) -> *mut c_void;
+    fn MoveToEx(hdc: Hdc, x: i32, y: i32, previous: *mut Point) -> i32;
+    fn LineTo(hdc: Hdc, x: i32, y: i32) -> i32;
 }
 
 #[link(name = "shell32")]
@@ -539,14 +583,10 @@ unsafe fn make_button(
 ) -> Hwnd {
     let class_name = wide("BUTTON");
     let text = wide(text);
-    let style = WS_CHILD
-        | WS_VISIBLE
-        | WS_TABSTOP
-        | if default_button {
-            BS_DEFPUSHBUTTON
-        } else {
-            BS_PUSHBUTTON
-        };
+    if default_button {
+        DEFAULT_BUTTON_ID.store(id, Ordering::Relaxed);
+    }
+    let style = WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_OWNERDRAW;
     let hwnd = unsafe {
         CreateWindowExW(
             0,
@@ -589,7 +629,7 @@ unsafe fn make_checkbox(
             0,
             class_name.as_ptr(),
             text.as_ptr(),
-            WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_AUTOCHECKBOX,
+            WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_OWNERDRAW,
             x,
             y,
             width,
@@ -608,31 +648,231 @@ unsafe fn make_checkbox(
     hwnd
 }
 
+fn window_text(hwnd: Hwnd) -> String {
+    let mut buffer = [0u16; 1024];
+    let length = unsafe { GetWindowTextW(hwnd, buffer.as_mut_ptr(), buffer.len() as i32) };
+    if length <= 0 {
+        String::new()
+    } else {
+        String::from_utf16_lossy(&buffer[..length as usize])
+    }
+}
+
+fn fill_solid(hdc: Hdc, rect: &Rect, color: u32) {
+    unsafe {
+        let brush = CreateSolidBrush(color);
+        if brush.is_null() {
+            return;
+        }
+        FillRect(hdc, rect, brush);
+        DeleteObject(brush.cast());
+    }
+}
+
+fn frame_solid(hdc: Hdc, rect: &Rect, color: u32) {
+    unsafe {
+        let brush = CreateSolidBrush(color);
+        if brush.is_null() {
+            return;
+        }
+        FrameRect(hdc, rect, brush);
+        DeleteObject(brush.cast());
+    }
+}
+
+fn shrink_rect(rect: Rect, amount: i32) -> Rect {
+    Rect {
+        left: rect.left + amount,
+        top: rect.top + amount,
+        right: rect.right - amount,
+        bottom: rect.bottom - amount,
+    }
+}
+
+fn draw_text_rect(hdc: Hdc, rect: &Rect, text: &str, color: u32, format: u32) {
+    let text = wide(text);
+    let mut target = *rect;
+    unsafe {
+        SetBkMode(hdc, TRANSPARENT);
+        SetTextColor(hdc, color);
+        DrawTextW(hdc, text.as_ptr(), -1, &mut target, format);
+    }
+}
+
+fn draw_check_mark(hdc: Hdc, box_rect: Rect, color: u32) {
+    let width = box_rect.right - box_rect.left;
+    let height = box_rect.bottom - box_rect.top;
+    let stroke = (width / 8).clamp(1, 4);
+    unsafe {
+        let pen = CreatePen(0, stroke, color);
+        if pen.is_null() {
+            return;
+        }
+        let previous = SelectObject(hdc, pen);
+        let left = box_rect.left;
+        let top = box_rect.top;
+        MoveToEx(
+            hdc,
+            left + width * 22 / 100,
+            top + height * 52 / 100,
+            std::ptr::null_mut(),
+        );
+        LineTo(hdc, left + width * 43 / 100, top + height * 73 / 100);
+        LineTo(hdc, left + width * 78 / 100, top + height * 28 / 100);
+        SelectObject(hdc, previous);
+        DeleteObject(pen);
+    }
+}
+
+fn draw_owner_button(item: &DrawItemStruct, palette: &theme::Palette) {
+    let pressed = item.item_state & ODS_SELECTED != 0;
+    let disabled = item.item_state & ODS_DISABLED != 0;
+    let focused = item.item_state & ODS_FOCUS != 0;
+    let is_default = item.ctl_id as usize == DEFAULT_BUTTON_ID.load(Ordering::Relaxed);
+    let background = if pressed {
+        palette.button_pressed
+    } else {
+        palette.button_bg
+    };
+    fill_solid(item.hdc, &item.rc_item, background);
+    frame_solid(
+        item.hdc,
+        &item.rc_item,
+        if is_default {
+            palette.accent
+        } else {
+            palette.button_border
+        },
+    );
+    let mut text_rect = item.rc_item;
+    if pressed {
+        text_rect.left += 1;
+        text_rect.top += 1;
+        text_rect.right += 1;
+        text_rect.bottom += 1;
+    }
+    draw_text_rect(
+        item.hdc,
+        &text_rect,
+        &window_text(item.hwnd_item),
+        if disabled {
+            palette.disabled_fg
+        } else {
+            palette.button_fg
+        },
+        DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
+    );
+    if focused {
+        frame_solid(item.hdc, &shrink_rect(item.rc_item, 4), palette.focus);
+    }
+}
+
+fn draw_owner_checkbox(item: &DrawItemStruct, palette: &theme::Palette) {
+    let disabled = item.item_state & ODS_DISABLED != 0;
+    let focused = item.item_state & ODS_FOCUS != 0;
+    let checked = item.ctl_id as usize == ID_AUTOSTART
+        && AUTOSTART_CHECKED.load(Ordering::Relaxed);
+    fill_solid(item.hdc, &item.rc_item, palette.window_bg);
+
+    let height = (item.rc_item.bottom - item.rc_item.top).max(1);
+    let box_size = ((height as f32 * 0.68).round() as i32).clamp(12, 40);
+    let box_left = item.rc_item.left + 2;
+    let box_top = item.rc_item.top + (height - box_size) / 2;
+    let box_rect = Rect {
+        left: box_left,
+        top: box_top,
+        right: box_left + box_size,
+        bottom: box_top + box_size,
+    };
+    fill_solid(
+        item.hdc,
+        &box_rect,
+        if checked {
+            palette.accent
+        } else {
+            palette.checkbox_bg
+        },
+    );
+    frame_solid(
+        item.hdc,
+        &box_rect,
+        if checked {
+            palette.accent
+        } else {
+            palette.checkbox_border
+        },
+    );
+    if checked {
+        draw_check_mark(item.hdc, box_rect, palette.accent_fg);
+    }
+
+    let label_rect = Rect {
+        left: box_rect.right + 8,
+        top: item.rc_item.top,
+        right: item.rc_item.right,
+        bottom: item.rc_item.bottom,
+    };
+    draw_text_rect(
+        item.hdc,
+        &label_rect,
+        &window_text(item.hwnd_item),
+        if disabled {
+            palette.disabled_fg
+        } else {
+            palette.label_fg
+        },
+        DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
+    );
+    if focused {
+        frame_solid(item.hdc, &shrink_rect(item.rc_item, 1), palette.focus);
+    }
+}
+
+fn draw_owner_item(lparam: isize) -> bool {
+    let Some(item) = (unsafe { (lparam as *const DrawItemStruct).as_ref() }) else {
+        return false;
+    };
+    let palette = theme::palette();
+    let font = unsafe { SendMessageW(item.hwnd_item, WM_GETFONT, 0, 0) as Hfont };
+    let previous_font = if font.is_null() {
+        std::ptr::null_mut()
+    } else {
+        unsafe { SelectObject(item.hdc, font) }
+    };
+    if item.ctl_id as usize == ID_AUTOSTART {
+        draw_owner_checkbox(item, palette);
+    } else {
+        draw_owner_button(item, palette);
+    }
+    if !previous_font.is_null() {
+        unsafe {
+            SelectObject(item.hdc, previous_font);
+        }
+    }
+    true
+}
+
 fn checkbox_checked(handle: &AtomicIsize) -> bool {
-    let raw = handle.load(Ordering::Relaxed);
-    if raw == 0 {
+    if handle.load(Ordering::Relaxed) == 0 {
         return false;
     }
-    unsafe { SendMessageW(raw as Hwnd, BM_GETCHECK, 0, 0) == BST_CHECKED as isize }
+    AUTOSTART_CHECKED.load(Ordering::Relaxed)
 }
 
 fn set_checkbox(handle: &AtomicIsize, checked: bool) {
+    AUTOSTART_CHECKED.store(checked, Ordering::Relaxed);
     let raw = handle.load(Ordering::Relaxed);
     if raw == 0 {
         return;
     }
     unsafe {
-        SendMessageW(
-            raw as Hwnd,
-            BM_SETCHECK,
-            if checked { BST_CHECKED } else { 0 },
-            0,
-        );
+        InvalidateRect(raw as Hwnd, std::ptr::null(), 0);
     }
 }
 
 fn toggle_autostart(owner: Hwnd) {
-    let wanted = checkbox_checked(&AUTOSTART_CHECK);
+    let wanted = !checkbox_checked(&AUTOSTART_CHECK);
+    set_checkbox(&AUTOSTART_CHECK, wanted);
     if let Err(error) = startup::set_enabled(wanted) {
         set_checkbox(&AUTOSTART_CHECK, startup::is_enabled());
         unsafe {
@@ -692,6 +932,16 @@ unsafe extern "system" fn window_proc(
     lparam: isize,
 ) -> isize {
     match msg {
+        WM_ERASEBKGND => {
+            let hdc = wparam as Hdc;
+            let mut rect: Rect = unsafe { std::mem::zeroed() };
+            unsafe {
+                GetClientRect(hwnd, &mut rect);
+            }
+            let palette = theme::palette();
+            fill_solid(hdc, &rect, palette.window_bg);
+            1
+        }
         WM_TIMER => {
             unsafe {
                 update_labels();
@@ -730,10 +980,36 @@ unsafe extern "system" fn window_proc(
             }
         }
         WM_CTLCOLORSTATIC => {
+            let hdc = wparam as Hdc;
+            let palette = theme::palette();
             unsafe {
-                SetBkMode(wparam as Hdc, TRANSPARENT);
+                SetTextColor(hdc, palette.label_fg);
+                SetBkMode(hdc, TRANSPARENT);
             }
-            unsafe { GetSysColorBrush(COLOR_WINDOW) as isize }
+            let brush = BACKGROUND_BRUSH.load(Ordering::Relaxed);
+            if brush == 0 {
+                unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
+            } else {
+                brush
+            }
+        }
+        WM_CTLCOLOREDIT => {
+            let hdc = wparam as Hdc;
+            let palette = theme::palette();
+            unsafe {
+                SetTextColor(hdc, palette.edit_fg);
+                SetBkColor(hdc, palette.edit_bg);
+            }
+            let brush = EDIT_BRUSH.load(Ordering::Relaxed);
+            if brush == 0 {
+                unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
+            } else {
+                brush
+            }
+        }
+        WM_DRAWITEM => {
+            draw_owner_item(lparam);
+            1
         }
         WM_CLOSE => {
             let tray_available = TRAY_ADDED.load(Ordering::Relaxed);
@@ -901,6 +1177,11 @@ pub fn run(ui: SharedUiState) -> Result<(), String> {
         let dpi = GetDpiForSystem();
         let scale = if dpi == 0 { 1.0 } else { dpi as f32 / 96.0 };
         let s = |value: i32| -> i32 { (value as f32 * scale).round() as i32 };
+        let palette = theme::palette();
+        let background_brush = CreateSolidBrush(palette.window_bg);
+        let edit_brush = CreateSolidBrush(palette.edit_bg);
+        BACKGROUND_BRUSH.store(background_brush as isize, Ordering::Relaxed);
+        EDIT_BRUSH.store(edit_brush as isize, Ordering::Relaxed);
 
         let instance = GetModuleHandleW(std::ptr::null());
         let class_name = wide("PalmForgeHostUi");
@@ -929,7 +1210,7 @@ pub fn run(ui: SharedUiState) -> Result<(), String> {
             h_instance: instance,
             h_icon: app_icon_big,
             h_cursor: cursor,
-            hbr_background: GetSysColorBrush(COLOR_WINDOW),
+            hbr_background: background_brush,
             lpsz_menu_name: std::ptr::null(),
             lpsz_class_name: class_name.as_ptr(),
             h_icon_sm: app_icon_small,
@@ -968,6 +1249,7 @@ pub fn run(ui: SharedUiState) -> Result<(), String> {
         if hwnd.is_null() {
             return Err("CreateWindowExW 失败".to_string());
         }
+        theme::apply_titlebar(hwnd);
 
         let face = wide("Microsoft YaHei UI");
         let font_title = CreateFontW(
@@ -1148,6 +1430,8 @@ pub fn run(ui: SharedUiState) -> Result<(), String> {
         }
 
         remove_tray_icon();
+        DeleteObject(background_brush.cast());
+        DeleteObject(edit_brush.cast());
         DeleteObject(font_title as *mut c_void);
         DeleteObject(font_body as *mut c_void);
         DeleteObject(font_body_bold as *mut c_void);
