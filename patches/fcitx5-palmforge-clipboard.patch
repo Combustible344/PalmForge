@@ -1,0 +1,1184 @@
+From 18a8c1ffb757ff67b28a0649d113cdf5db1bbda8 Mon Sep 17 00:00:00 2001
+From: PalmForge <palmforge@local>
+Date: Fri, 1 Jan 2027 01:05:58 +0800
+Subject: [PATCH 1/3] feat: add PalmForge clipboard sync service
+
+Adds a text-only clipboard bridge for the PalmForge Windows host: settings for host/port/auto-discovery, a foreground sync service with notification and stop action, phone clipboard listening, host polling with loop suppression, and LAN UDP V2 discovery. Also trims unused plugin modules and pins local NDK/CMake versions for this fork.
+---
+ PALMFORGE.md                                  | 107 +++++
+ app/src/main/AndroidManifest.xml              |  11 +-
+ .../fcitx/fcitx5/android/FcitxApplication.kt  |   6 +-
+ .../PalmForgeClipboardCoordinator.kt          |  96 +++++
+ .../palmforge/PalmForgeClipboardService.kt    | 157 +++++++
+ .../palmforge/PalmForgeClipboardSync.kt       | 394 ++++++++++++++++++
+ .../fcitx5/android/data/prefs/AppPrefs.kt     |  22 +-
+ .../data/prefs/ManagedPreferenceCategory.kt   |  18 +-
+ .../android/data/prefs/ManagedPreferenceUi.kt |  26 +-
+ app/src/main/res/values-zh-rCN/strings.xml    |  19 +-
+ app/src/main/res/values/strings.xml           |  19 +-
+ gradle.properties                             |   7 +-
+ settings.gradle.kts                           |  10 -
+ 13 files changed, 874 insertions(+), 18 deletions(-)
+ create mode 100644 PALMFORGE.md
+ create mode 100644 app/src/main/java/org/fcitx/fcitx5/android/data/clipboard/palmforge/PalmForgeClipboardCoordinator.kt
+ create mode 100644 app/src/main/java/org/fcitx/fcitx5/android/data/clipboard/palmforge/PalmForgeClipboardService.kt
+ create mode 100644 app/src/main/java/org/fcitx/fcitx5/android/data/clipboard/palmforge/PalmForgeClipboardSync.kt
+
+diff --git a/PALMFORGE.md b/PALMFORGE.md
+new file mode 100644
+index 0000000..35a51a6
+--- /dev/null
++++ b/PALMFORGE.md
+@@ -0,0 +1,107 @@
++# PalmForge clipboard-sync fork of Fcitx5 for Android
++
++This directory is a source fork of
++[fcitx5-android](https://github.com/fcitx5-android/fcitx5-android) at upstream
++commit `cfafcc4d1a83cbef80314044a73e268249432885`.  The upstream project is
++licensed under **LGPL-2.1-or-later**; see [LICENSE](LICENSE).  The added
++PalmForge files carry the same license and SPDX headers.
++
++## What was added
++
++- **PalmForge clipboard sync** settings under Fcitx's existing Clipboard
++  settings page:
++  - `palmforge_sync_enabled` (default off)
++  - `palmforge_sync_host` (blank = LAN auto-discovery)
++  - `palmforge_sync_port` (default 47802)
++- A foreground service (`PalmForgeClipboardService`) with a persistent
++  notification and a Stop action.  It holds one connection to the PalmForge
++  host and keeps working while another app is in front, as long as this fork is
++  the system's current input method.
++- A text-only sync worker (`PalmForgeClipboardSync`) that:
++  - sends phone clipboard changes to the host immediately when Fcitx is the
++    current keyboard;
++  - polls the host every 500 ms for PC clipboard changes;
++  - suppresses echoes with a last-known-value cache on both directions;
++  - discovers `PALMFORGE_DISCOVER_V2` hosts on UDP 47801 when the host field is
++    blank, otherwise connects to the configured host/port.
++- A `text` preference helper and `Text` preference UI for the host field.
++- Debug-build label changed to `PalmForge IME (Fcitx5)`; the package remains
++  `org.fcitx.fcitx5.android.debug` and is installed separately from an official
++  Fcitx5 release.
++
++The existing Fcitx clipboard history database and UI are untouched.  When the
++service writes a clipboard item, Fcitx's own clipboard listener still records it
++in history if clipboard history is enabled.
++
++## Protocol used with the PalmForge host
++
++Dedicated TCP port 47802 (the input app keeps using TCP 47800):
++
++```text
++HELLO_CLIP PalmForgeIME  -> OK / NO
++PING                     -> PONG
++GET                      -> CLIP <hex UTF-8> / CLIP EMPTY / ERR ...
++SET <hex UTF-8>          -> OK / ERR ...
++```
++
++Only plain text up to 64 KiB is accepted.  The host reads/writes the Windows
++clipboard as `CF_UNICODETEXT`.  This is an unauthenticated plaintext LAN
++prototype; enable it only on trusted networks.
++
++## Local build modifications
++
++The fork removes unused plugin projects from `settings.gradle.kts` to avoid
++fetching every plugin submodule.  `gradle.properties` pins the toolchain that is
++installed on this machine:
++
++```properties
++buildABI=arm64-v8a
++cmakeVersion=3.22.1
++ndkVersion=27.0.12077973
++```
++
++These overrides are local to this fork; upstream's default NDK/CMake versions
++are newer.  A full build was verified with these versions.  Only the core app
++and its Chinese-input libraries are built.
++
++Required native submodules for the app are pinned to the upstream commits:
++`lib/fcitx5/.../fcitx5`, `lib/fcitx5/.../prebuilt`, `lib/fcitx5-lua`,
++`lib/libime`, and `lib/fcitx5-chinese-addons`, including their nested submodules.
++
++### Build command used on this machine
++
++Prerequisites: Android SDK 36, build-tools 36.1.0, NDK 27.0.12077973, CMake
++3.22.1, JDK 21, MSYS2 `extra-cmake-modules` and `gettext-tools` (for ITS rules).
++
++```powershell
++$env:JAVA_HOME='D:\Runtime\openjdk-21+35_windows-x64_bin\jdk-21'
++$env:ANDROID_HOME='D:\Runtime\Android'
++$env:ANDROID_SDK_ROOT='D:\Runtime\Android'
++$env:ECM_DIR='D:/Runtime/msys64/ucrt64/share/ECM/cmake'
++$env:GETTEXTDATADIR='D:/Runtime/msys64/ucrt64/share/gettext-1.0'
++$env:Path = "D:\Runtime\openjdk-21+35_windows-x64_bin\jdk-21\bin;D:\Runtime\msys64\usr\bin;$env:Path"
++cd D:\workspace\PalmForge\apps\fcitx5-android
++.\gradlew.bat --no-daemon --console=plain :app:assembleDebug
++```
++
++Output:
++
++```text
++app/build/outputs/apk/debug/org.fcitx.fcitx5.android-cfafcc4-arm64-v8a-debug.apk
++```
++
++The APK is copied to `dist/palmforge-fcitx5-ime.apk` in the PalmForge repo.
++
++## Enabling
++
++1. Install the APK.  On MIUI, `adb install -r --no-streaming <apk>` was needed;
++   the streaming install once returned `INSTALL_FAILED_USER_RESTRICTED`.
++2. Enable `PalmForge 输入法（Fcitx5）` in Android's input-method settings and
++   select it as the current keyboard.
++3. Open the app, complete Fcitx's setup (select Pinyin/Chinese as needed), open
++   Settings → Clipboard, and turn on **Enable PalmForge clipboard sync**.
++4. Leave the host field blank for LAN auto-discovery, or enter the PalmForge
++   PC's IP and the clipboard port 47802.  For USB-only use, run
++   `adb reverse tcp:47802 tcp:47802` and use `127.0.0.1:47802`.
++5. Allow notifications for Fcitx5 so the ongoing sync notification and Stop
++   action are visible.
+diff --git a/app/src/main/AndroidManifest.xml b/app/src/main/AndroidManifest.xml
+index fcc089b..13f0bf4 100644
+--- a/app/src/main/AndroidManifest.xml
++++ b/app/src/main/AndroidManifest.xml
+@@ -11,6 +11,10 @@
+         android:name="${applicationId}.DYNAMIC_RECEIVER_NOT_EXPORTED_PERMISSION"
+         tools:node="remove" />
+ 
++    <uses-permission android:name="android.permission.INTERNET" />
++    <uses-permission android:name="android.permission.CHANGE_NETWORK_STATE" />
++    <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
++    <uses-permission android:name="android.permission.FOREGROUND_SERVICE_CONNECTED_DEVICE" />
+     <uses-permission android:name="android.permission.VIBRATE" />
+     <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
+ 
+@@ -146,6 +150,11 @@
+             </intent-filter>
+         </service>
+ 
++        <service
++            android:name=".data.clipboard.palmforge.PalmForgeClipboardService"
++            android:exported="false"
++            android:foregroundServiceType="connectedDevice" />
++
+         <provider
+             android:name=".provider.FcitxDataProvider"
+             android:authorities="${applicationId}.provider"
+@@ -182,4 +191,4 @@
+         </provider>
+     </application>
+ 
+-</manifest>
+\ No newline at end of file
++</manifest>
+diff --git a/app/src/main/java/org/fcitx/fcitx5/android/FcitxApplication.kt b/app/src/main/java/org/fcitx/fcitx5/android/FcitxApplication.kt
+index bd293b9..2b05652 100644
+--- a/app/src/main/java/org/fcitx/fcitx5/android/FcitxApplication.kt
++++ b/app/src/main/java/org/fcitx/fcitx5/android/FcitxApplication.kt
+@@ -20,6 +20,7 @@ import kotlinx.coroutines.MainScope
+ import kotlinx.coroutines.plus
+ import org.fcitx.fcitx5.android.daemon.FcitxDaemon
+ import org.fcitx.fcitx5.android.data.clipboard.ClipboardManager
++import org.fcitx.fcitx5.android.data.clipboard.palmforge.PalmForgeClipboardCoordinator
+ import org.fcitx.fcitx5.android.data.prefs.AppPrefs
+ import org.fcitx.fcitx5.android.data.theme.ThemeManager
+ import org.fcitx.fcitx5.android.ui.main.LogActivity
+@@ -134,6 +135,9 @@ class FcitxApplication : Application() {
+             setValue(currentPid)
+         }
+         ClipboardManager.init(ctx)
++        if (!isDirectBootMode) {
++            PalmForgeClipboardCoordinator.init(ctx)
++        }
+         ThemeManager.init(resources.configuration)
+         Locales.onLocaleChange(resources.configuration)
+         registerReceiver(shutdownReceiver, IntentFilter(Intent.ACTION_SHUTDOWN))
+@@ -182,4 +186,4 @@ class FcitxApplication : Application() {
+          */
+         const val PERMISSION_TEST_INPUT_METHOD = "android.permission.READ_INPUT_STATE"
+     }
+-}
+\ No newline at end of file
++}
+diff --git a/app/src/main/java/org/fcitx/fcitx5/android/data/clipboard/palmforge/PalmForgeClipboardCoordinator.kt b/app/src/main/java/org/fcitx/fcitx5/android/data/clipboard/palmforge/PalmForgeClipboardCoordinator.kt
+new file mode 100644
+index 0000000..36f3bd0
+--- /dev/null
++++ b/app/src/main/java/org/fcitx/fcitx5/android/data/clipboard/palmforge/PalmForgeClipboardCoordinator.kt
+@@ -0,0 +1,96 @@
++/*
++ * SPDX-License-Identifier: LGPL-2.1-or-later
++ * SPDX-FileCopyrightText: Copyright 2027 PalmForge contributors
++ */
++package org.fcitx.fcitx5.android.data.clipboard.palmforge
++
++import android.content.Context
++import android.content.Intent
++import android.os.Handler
++import android.os.Looper
++import androidx.annotation.Keep
++import androidx.core.content.ContextCompat
++import org.fcitx.fcitx5.android.data.prefs.AppPrefs
++import org.fcitx.fcitx5.android.data.prefs.ManagedPreference
++import timber.log.Timber
++
++/**
++ * Bridges the Fcitx clipboard settings to a foreground synchronization service.
++ *
++ * The service keeps one connection to the PalmForge host. Because this package
++ * is intended to be the system's current input method, its foreground service
++ * is allowed to read/write the clipboard even while another app has focus.
++ */
++object PalmForgeClipboardCoordinator {
++    private val handler = Handler(Looper.getMainLooper())
++    private var initialized = false
++    private lateinit var appContext: Context
++    private lateinit var prefs: AppPrefs.Clipboard
++
++    private val restartRunnable = Runnable {
++        if (::prefs.isInitialized && prefs.palmforgeSyncEnabled.getValue()) {
++            startService()
++        } else {
++            stopService()
++        }
++    }
++
++    @Keep
++    private val enabledListener = ManagedPreference.OnChangeListener<Boolean> { _, enabled ->
++        handler.removeCallbacks(restartRunnable)
++        if (enabled) {
++            startService()
++        } else {
++            stopService()
++        }
++    }
++
++    @Keep
++    private val hostListener = ManagedPreference.OnChangeListener<String> { _, _ ->
++        scheduleRestart()
++    }
++
++    @Keep
++    private val portListener = ManagedPreference.OnChangeListener<Int> { _, _ ->
++        scheduleRestart()
++    }
++
++    fun init(context: Context) {
++        if (initialized) return
++        initialized = true
++        appContext = context.applicationContext
++        prefs = AppPrefs.getInstance().clipboard
++        prefs.palmforgeSyncEnabled.registerOnChangeListener(enabledListener)
++        prefs.palmforgeSyncHost.registerOnChangeListener(hostListener)
++        prefs.palmforgeSyncPort.registerOnChangeListener(portListener)
++        if (prefs.palmforgeSyncEnabled.getValue()) {
++            startService()
++        }
++    }
++
++    private fun scheduleRestart() {
++        if (!prefs.palmforgeSyncEnabled.getValue()) return
++        stopService()
++        handler.removeCallbacks(restartRunnable)
++        handler.postDelayed(restartRunnable, 300)
++    }
++
++    private fun startService() {
++        if (!::appContext.isInitialized) return
++        try {
++            ContextCompat.startForegroundService(
++                appContext,
++                Intent(appContext, PalmForgeClipboardService::class.java)
++            )
++        } catch (e: Exception) {
++            // Background foreground-service starts can be refused on newer Android
++            // versions. The settings UI path (foreground app) always works.
++            Timber.w(e, "Unable to start PalmForge clipboard sync service")
++        }
++    }
++
++    private fun stopService() {
++        if (!::appContext.isInitialized) return
++        appContext.stopService(Intent(appContext, PalmForgeClipboardService::class.java))
++    }
++}
+diff --git a/app/src/main/java/org/fcitx/fcitx5/android/data/clipboard/palmforge/PalmForgeClipboardService.kt b/app/src/main/java/org/fcitx/fcitx5/android/data/clipboard/palmforge/PalmForgeClipboardService.kt
+new file mode 100644
+index 0000000..35831dd
+--- /dev/null
++++ b/app/src/main/java/org/fcitx/fcitx5/android/data/clipboard/palmforge/PalmForgeClipboardService.kt
+@@ -0,0 +1,157 @@
++/*
++ * SPDX-License-Identifier: LGPL-2.1-or-later
++ * SPDX-FileCopyrightText: Copyright 2027 PalmForge contributors
++ */
++package org.fcitx.fcitx5.android.data.clipboard.palmforge
++
++import android.app.NotificationChannel
++import android.app.NotificationManager
++import android.app.Notification
++import android.app.PendingIntent
++import android.app.Service
++import android.content.Intent
++import android.content.pm.ServiceInfo
++import android.os.Build
++import android.os.Handler
++import android.os.IBinder
++import android.os.Looper
++import androidx.core.app.NotificationCompat
++import org.fcitx.fcitx5.android.R
++import org.fcitx.fcitx5.android.data.prefs.AppPrefs
++import org.fcitx.fcitx5.android.ui.main.MainActivity
++import timber.log.Timber
++
++/**
++ * Keeps the PalmForge clipboard connection alive while Fcitx is the default IME.
++ * The visible notification doubles as the opt-out control for background access.
++ */
++class PalmForgeClipboardService : Service() {
++    private val handler = Handler(Looper.getMainLooper())
++    private var worker: PalmForgeClipboardSync? = null
++    private lateinit var prefs: AppPrefs.Clipboard
++    private lateinit var notificationManager: NotificationManager
++
++    override fun onCreate() {
++        super.onCreate()
++        prefs = AppPrefs.getInstance().clipboard
++        notificationManager = getSystemService(NotificationManager::class.java)
++        createNotificationChannel()
++    }
++
++    override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
++        if (intent?.action == ACTION_STOP) {
++            prefs.palmforgeSyncEnabled.setValue(false)
++        }
++        if (!prefs.palmforgeSyncEnabled.getValue()) {
++            stopSync()
++            stopSelf()
++            return START_NOT_STICKY
++        }
++        startAsForeground(getString(R.string.palmforge_clipboard_sync_starting))
++        if (worker == null) {
++            val sync = PalmForgeClipboardSync(applicationContext) { status ->
++                handler.post {
++                    if (worker != null) updateNotification(status)
++                }
++            }
++            worker = sync
++            sync.start()
++        }
++        return START_STICKY
++    }
++
++    override fun onDestroy() {
++        stopSync()
++        super.onDestroy()
++    }
++
++    override fun onBind(intent: Intent?): IBinder? = null
++
++    private fun stopSync() {
++        worker?.stop()
++        worker = null
++    }
++
++    private fun startAsForeground(status: String) {
++        lastStatus = status
++        val notification = buildNotification(status)
++        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
++            try {
++                startForeground(
++                    NOTIFICATION_ID,
++                    notification,
++                    ServiceInfo.FOREGROUND_SERVICE_TYPE_CONNECTED_DEVICE
++                )
++            } catch (e: Exception) {
++                Timber.w(e, "connectedDevice foreground type failed; using basic foreground service")
++                startForeground(NOTIFICATION_ID, notification)
++            }
++        } else {
++            startForeground(NOTIFICATION_ID, notification)
++        }
++    }
++
++    private fun updateNotification(status: String) {
++        if (status == lastStatus) return
++        lastStatus = status
++        try {
++            notificationManager.notify(NOTIFICATION_ID, buildNotification(status))
++        } catch (e: Exception) {
++            Timber.w(e, "Unable to update PalmForge clipboard notification")
++        }
++    }
++
++    private var lastStatus: String? = null
++
++    private fun buildNotification(status: String): Notification {
++        val stopIntent = Intent(this, PalmForgeClipboardService::class.java).setAction(ACTION_STOP)
++        val stopPendingIntent = PendingIntent.getService(
++            this,
++            1,
++            stopIntent,
++            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
++        )
++        val openIntent = Intent(this, MainActivity::class.java).apply {
++            flags = Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP
++        }
++        val openPendingIntent = PendingIntent.getActivity(
++            this,
++            0,
++            openIntent,
++            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
++        )
++        return NotificationCompat.Builder(this, CHANNEL_ID)
++            .setSmallIcon(R.drawable.ic_clipboard)
++            .setContentTitle(getString(R.string.palmforge_clipboard_sync))
++            .setContentText(status)
++            .setStyle(NotificationCompat.BigTextStyle().bigText(status))
++            .setContentIntent(openPendingIntent)
++            .addAction(0, getString(R.string.palmforge_clipboard_sync_stop), stopPendingIntent)
++            .setOngoing(true)
++            .setOnlyAlertOnce(true)
++            .setShowWhen(false)
++            .setCategory(NotificationCompat.CATEGORY_SERVICE)
++            .setPriority(NotificationCompat.PRIORITY_LOW)
++            .build()
++    }
++
++    private fun createNotificationChannel() {
++        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.O) return
++        val channel = NotificationChannel(
++            CHANNEL_ID,
++            getString(R.string.palmforge_clipboard_sync_channel),
++            NotificationManager.IMPORTANCE_LOW
++        ).apply {
++            description = getString(R.string.palmforge_clipboard_sync_channel_description)
++            setShowBadge(false)
++        }
++        notificationManager.createNotificationChannel(channel)
++    }
++
++    companion object {
++        private const val CHANNEL_ID = "palmforge_clipboard_sync"
++        private const val NOTIFICATION_ID = 47802
++        private const val ACTION_STOP =
++            "org.fcitx.fcitx5.android.action.PALMFORGE_CLIPBOARD_STOP"
++    }
++}
+diff --git a/app/src/main/java/org/fcitx/fcitx5/android/data/clipboard/palmforge/PalmForgeClipboardSync.kt b/app/src/main/java/org/fcitx/fcitx5/android/data/clipboard/palmforge/PalmForgeClipboardSync.kt
+new file mode 100644
+index 0000000..aef31b3
+--- /dev/null
++++ b/app/src/main/java/org/fcitx/fcitx5/android/data/clipboard/palmforge/PalmForgeClipboardSync.kt
+@@ -0,0 +1,394 @@
++/*
++ * SPDX-License-Identifier: LGPL-2.1-or-later
++ * SPDX-FileCopyrightText: Copyright 2027 PalmForge contributors
++ */
++package org.fcitx.fcitx5.android.data.clipboard.palmforge
++
++import android.content.ClipData
++import android.content.ClipboardManager
++import android.content.Context
++import android.os.Build
++import android.os.Handler
++import android.os.Looper
++import android.os.SystemClock
++import android.text.Html
++import org.fcitx.fcitx5.android.R
++import org.fcitx.fcitx5.android.data.prefs.AppPrefs
++import timber.log.Timber
++import java.io.BufferedReader
++import java.io.BufferedWriter
++import java.io.IOException
++import java.io.InputStreamReader
++import java.io.OutputStreamWriter
++import java.net.DatagramPacket
++import java.net.DatagramSocket
++import java.net.InetAddress
++import java.net.InetSocketAddress
++import java.net.NetworkInterface
++import java.net.Socket
++import java.net.SocketTimeoutException
++import java.util.Collections
++import java.util.concurrent.atomic.AtomicReference
++
++/**
++ * Text-only clipboard bridge to PalmForge's clipboard port.
++ *
++ * The protocol is strictly request/response (PalmForge host never pushes):
++ *   HELLO_CLIP <name> -> OK
++ *   GET               -> CLIP <hex> | CLIP EMPTY | ERR ...
++ *   SET <hex>         -> OK | ERR ...
++ *
++ * Phone-to-PC copies are sent as soon as the clipboard listener fires,
++ * PC-to-phone copies are fetched every 500 ms. A last-known-value cache on
++ * both sides prevents the two ends from bouncing the same text forever.
++ */
++class PalmForgeClipboardSync(
++    context: Context,
++    private val onStatus: (String) -> Unit
++) {
++    private data class Target(val host: String, val port: Int)
++
++    private val appContext = context.applicationContext
++    private val clipboardManager = appContext.getSystemService(ClipboardManager::class.java)
++    private val mainHandler = Handler(Looper.getMainLooper())
++    private val prefs = AppPrefs.getInstance().clipboard
++    private val pendingPhoneText = AtomicReference<String?>(null)
++
++    @Volatile
++    private var running = false
++
++    @Volatile
++    private var socket: Socket? = null
++
++    @Volatile
++    private var lastPcText: String? = null
++
++    private var listener: ClipboardManager.OnPrimaryClipChangedListener? = null
++    private var worker: Thread? = null
++
++    fun start() {
++        if (running) return
++        running = true
++        val localListener = ClipboardManager.OnPrimaryClipChangedListener {
++            onPhoneClipboardChanged()
++        }
++        listener = localListener
++        mainHandler.post {
++            if (running) {
++                clipboardManager.addPrimaryClipChangedListener(localListener)
++            }
++        }
++        worker = Thread({ runLoop() }, "PalmForgeClipboardSync").apply {
++            isDaemon = true
++            start()
++        }
++    }
++
++    fun stop() {
++        if (!running && worker == null) return
++        running = false
++        try {
++            socket?.close()
++        } catch (_: Exception) {
++        }
++        socket = null
++        val localListener = listener
++        listener = null
++        if (localListener != null) {
++            mainHandler.post {
++                clipboardManager.removePrimaryClipChangedListener(localListener)
++            }
++        }
++        worker?.interrupt()
++        val localWorker = worker
++        worker = null
++        try {
++            localWorker?.join(500)
++        } catch (_: InterruptedException) {
++            Thread.currentThread().interrupt()
++        }
++        pendingPhoneText.set(null)
++        lastPcText = null
++    }
++
++    private fun onPhoneClipboardChanged() {
++        if (!running) return
++        val clip = try {
++            clipboardManager.primaryClip
++        } catch (e: Exception) {
++            Timber.w(e, "PalmForge clipboard read failed")
++            return
++        }
++        if (clip == null || clip.itemCount == 0) return
++        val item = clip.getItemAt(0) ?: return
++        val text = item.text?.toString()
++            ?: item.htmlText?.toString()?.let { htmlToText(it) }
++            ?: return
++        if (text.isBlank() || text.contains('\u0000')) return
++        val bytes = text.toByteArray(Charsets.UTF_8)
++        if (bytes.size > MAX_TEXT_BYTES) {
++            onStatus(appContext.getString(R.string.palmforge_clipboard_sync_too_large))
++            return
++        }
++        if (text == lastPcText) return
++        pendingPhoneText.set(text)
++    }
++
++    private fun htmlToText(html: String): String {
++        return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
++            Html.fromHtml(html, Html.FROM_HTML_MODE_LEGACY).toString()
++        } else {
++            legacyHtmlToText(html)
++        }
++    }
++
++    @Suppress("DEPRECATION")
++    private fun legacyHtmlToText(html: String): String = Html.fromHtml(html).toString()
++
++    private fun runLoop() {
++        var retryDelay = 500L
++        while (running) {
++            try {
++                val target = resolveTarget()
++                if (target == null) {
++                    onStatus(appContext.getString(R.string.palmforge_clipboard_sync_searching))
++                    try {
++                        Thread.sleep(1500)
++                    } catch (_: InterruptedException) {
++                        if (!running) break
++                    }
++                    continue
++                }
++                onStatus(
++                    appContext.getString(
++                        R.string.palmforge_clipboard_sync_connecting,
++                        target.host,
++                        target.port
++                    )
++                )
++                val connection = Socket()
++                socket = connection
++                connection.tcpNoDelay = true
++                connection.connect(InetSocketAddress(target.host, target.port), 5000)
++                connection.soTimeout = 4000
++                val writer = BufferedWriter(
++                    OutputStreamWriter(connection.getOutputStream(), Charsets.UTF_8)
++                )
++                val reader = BufferedReader(
++                    InputStreamReader(connection.getInputStream(), Charsets.UTF_8)
++                )
++                writer.write("HELLO_CLIP PalmForgeIME")
++                writer.newLine()
++                writer.flush()
++                val greeting = reader.readLine()
++                if (greeting != "OK") {
++                    throw IOException("PalmForge host rejected clipboard client: $greeting")
++                }
++                pendingPhoneText.set(null)
++                retryDelay = 500L
++                onStatus(
++                    appContext.getString(
++                        R.string.palmforge_clipboard_sync_connected,
++                        target.host,
++                        target.port
++                    )
++                )
++
++                var nextPoll = SystemClock.elapsedRealtime()
++                while (running) {
++                    val phoneText = pendingPhoneText.getAndSet(null)
++                    if (phoneText != null) {
++                        if (phoneText != lastPcText) {
++                            writer.write("SET " + encodeHex(phoneText.toByteArray(Charsets.UTF_8)))
++                            writer.newLine()
++                            writer.flush()
++                            val reply = reader.readLine() ?: throw IOException("host disconnected")
++                            if (reply == "OK") {
++                                lastPcText = phoneText
++                            } else {
++                                Timber.w("PalmForge clipboard SET rejected: %s", reply)
++                                onStatus(
++                                    appContext.getString(
++                                        R.string.palmforge_clipboard_sync_denied,
++                                        reply
++                                    )
++                                )
++                            }
++                        }
++                        continue
++                    }
++                    val now = SystemClock.elapsedRealtime()
++                    if (now >= nextPoll) {
++                        nextPoll = now + POLL_INTERVAL_MS
++                        writer.write("GET")
++                        writer.newLine()
++                        writer.flush()
++                        val reply = reader.readLine() ?: throw IOException("host disconnected")
++                        if (reply.startsWith("CLIP ")) {
++                            val payload = reply.substring(5)
++                            if (payload != "EMPTY") {
++                                val bytes = decodeHex(payload)
++                                if (bytes != null && bytes.size <= MAX_TEXT_BYTES) {
++                                    val text = String(bytes, Charsets.UTF_8)
++                                    if (text.isNotBlank() &&
++                                        !text.contains('\u0000') &&
++                                        text != lastPcText
++                                    ) {
++                                        lastPcText = text
++                                        mainHandler.post { applyRemoteText(text) }
++                                    }
++                                }
++                            }
++                        } else if (reply.startsWith("ERR ")) {
++                            Timber.w("PalmForge clipboard GET failed: %s", reply)
++                        }
++                    } else {
++                        try {
++                            Thread.sleep(40)
++                        } catch (_: InterruptedException) {
++                            if (!running) break
++                        }
++                    }
++                }
++            } catch (e: Exception) {
++                if (running) {
++                    Timber.w(e, "PalmForge clipboard connection error")
++                    onStatus(appContext.getString(R.string.palmforge_clipboard_sync_retrying))
++                }
++            } finally {
++                try {
++                    socket?.close()
++                } catch (_: Exception) {
++                }
++                socket = null
++            }
++            if (running) {
++                try {
++                    Thread.sleep(retryDelay)
++                } catch (_: InterruptedException) {
++                    if (!running) break
++                }
++                retryDelay = (retryDelay * 2).coerceAtMost(5000L)
++            }
++        }
++    }
++
++    private fun applyRemoteText(text: String) {
++        if (!running) return
++        try {
++            clipboardManager.setPrimaryClip(ClipData.newPlainText("PalmForge", text))
++        } catch (e: Exception) {
++            Timber.w(e, "PalmForge clipboard write failed")
++            onStatus(appContext.getString(R.string.palmforge_clipboard_sync_write_failed))
++        }
++    }
++
++    private fun resolveTarget(): Target? {
++        val configured = prefs.palmforgeSyncHost.getValue().trim()
++        if (configured.isNotEmpty()) {
++            val port = prefs.palmforgeSyncPort.getValue()
++            if (port !in 1..65535) return null
++            return Target(configured, port)
++        }
++        return discoverHost()
++    }
++
++    private fun discoverHost(): Target? {
++        val discoverySocket = try {
++            DatagramSocket()
++        } catch (_: Exception) {
++            return null
++        }
++        try {
++            discoverySocket.broadcast = true
++            discoverySocket.soTimeout = 200
++            val request = DISCOVERY_REQUEST.toByteArray(Charsets.UTF_8)
++            var sent = 0
++            for (target in broadcastTargets()) {
++                try {
++                    discoverySocket.send(DatagramPacket(request, request.size, target, DISCOVERY_PORT))
++                    sent++
++                } catch (_: Exception) {
++                }
++            }
++            if (sent == 0) return null
++            val deadline = System.nanoTime() + DISCOVERY_TIMEOUT_MS * 1_000_000L
++            while (running && System.nanoTime() < deadline) {
++                val buffer = ByteArray(512)
++                val packet = DatagramPacket(buffer, buffer.size)
++                try {
++                    discoverySocket.receive(packet)
++                } catch (_: SocketTimeoutException) {
++                    continue
++                } catch (_: Exception) {
++                    return null
++                }
++                val text = String(packet.data, packet.offset, packet.length, Charsets.UTF_8).trim()
++                val parts = text.split(' ', limit = 4)
++                if (parts.size < 4 || parts[0] != DISCOVERY_RESPONSE_PREFIX) continue
++                val clipboardPort = parts[2].toIntOrNull() ?: continue
++                if (clipboardPort !in 1..65535) continue
++                val address = packet.address?.hostAddress ?: continue
++                if (address.contains(':')) continue
++                return Target(address, clipboardPort)
++            }
++        } catch (e: Exception) {
++            Timber.w(e, "PalmForge LAN discovery failed")
++        } finally {
++            discoverySocket.close()
++        }
++        return null
++    }
++
++    private fun broadcastTargets(): Set<InetAddress> {
++        val targets = linkedSetOf<InetAddress>()
++        try {
++            targets.add(InetAddress.getByName("255.255.255.255"))
++        } catch (_: Exception) {
++        }
++        try {
++            val interfaces = NetworkInterface.getNetworkInterfaces() ?: return targets
++            for (networkInterface in Collections.list(interfaces)) {
++                if (!networkInterface.isUp || networkInterface.isLoopback) continue
++                for (address in networkInterface.interfaceAddresses) {
++                    val broadcast = address.broadcast ?: continue
++                    targets.add(broadcast)
++                }
++            }
++        } catch (_: Exception) {
++        }
++        return targets
++    }
++
++    companion object {
++        private const val MAX_TEXT_BYTES = 64 * 1024
++        private const val DISCOVERY_PORT = 47801
++        private const val DISCOVERY_REQUEST = "PALMFORGE_DISCOVER_V2"
++        private const val DISCOVERY_RESPONSE_PREFIX = "PALMFORGE_HOST_V2"
++        private const val DISCOVERY_TIMEOUT_MS = 1500L
++        private const val POLL_INTERVAL_MS = 500L
++
++        private fun encodeHex(bytes: ByteArray): String {
++            val digits = "0123456789abcdef"
++            val output = StringBuilder(bytes.size * 2)
++            for (byte in bytes) {
++                val value = byte.toInt() and 0xff
++                output.append(digits[value ushr 4])
++                output.append(digits[value and 0x0f])
++            }
++            return output.toString()
++        }
++
++        private fun decodeHex(hex: String): ByteArray? {
++            if (hex.length % 2 != 0) return null
++            val output = ByteArray(hex.length / 2)
++            for (i in output.indices) {
++                val high = Character.digit(hex[i * 2], 16)
++                val low = Character.digit(hex[i * 2 + 1], 16)
++                if (high < 0 || low < 0) return null
++                output[i] = ((high shl 4) or low).toByte()
++            }
++            return output
++        }
++    }
++}
+diff --git a/app/src/main/java/org/fcitx/fcitx5/android/data/prefs/AppPrefs.kt b/app/src/main/java/org/fcitx/fcitx5/android/data/prefs/AppPrefs.kt
+index bed1cbf..13b9ae1 100644
+--- a/app/src/main/java/org/fcitx/fcitx5/android/data/prefs/AppPrefs.kt
++++ b/app/src/main/java/org/fcitx/fcitx5/android/data/prefs/AppPrefs.kt
+@@ -355,6 +355,26 @@ class AppPrefs(private val sharedPreferences: SharedPreferences) {
+         val clipboardMaskSensitive = switch(
+             R.string.clipboard_mask_sensitive, "clipboard_mask_sensitive", true
+         ) { clipboardListening.getValue() }
++
++        val palmforgeSyncEnabled = switch(
++            R.string.palmforge_clipboard_sync_enable,
++            "palmforge_sync_enabled",
++            false,
++            R.string.palmforge_clipboard_sync_summary
++        )
++        val palmforgeSyncHost = text(
++            R.string.palmforge_clipboard_sync_host,
++            "palmforge_sync_host",
++            "",
++            R.string.palmforge_clipboard_sync_auto
++        ) { palmforgeSyncEnabled.getValue() }
++        val palmforgeSyncPort = int(
++            R.string.palmforge_clipboard_sync_port,
++            "palmforge_sync_port",
++            47802,
++            1,
++            65535
++        ) { palmforgeSyncEnabled.getValue() }
+     }
+ 
+     inner class Symbols : ManagedPreferenceCategory(R.string.emoji_and_symbols, sharedPreferences) {
+@@ -442,4 +462,4 @@ class AppPrefs(private val sharedPreferences: SharedPreferences) {
+ 
+         fun getInstance() = instance!!
+     }
+-}
+\ No newline at end of file
++}
+diff --git a/app/src/main/java/org/fcitx/fcitx5/android/data/prefs/ManagedPreferenceCategory.kt b/app/src/main/java/org/fcitx/fcitx5/android/data/prefs/ManagedPreferenceCategory.kt
+index 0d4a350..b9596da 100644
+--- a/app/src/main/java/org/fcitx/fcitx5/android/data/prefs/ManagedPreferenceCategory.kt
++++ b/app/src/main/java/org/fcitx/fcitx5/android/data/prefs/ManagedPreferenceCategory.kt
+@@ -78,6 +78,22 @@ abstract class ManagedPreferenceCategory(
+         return pref
+     }
+ 
++    protected fun text(
++        @StringRes
++        title: Int,
++        key: String,
++        defaultValue: String,
++        @StringRes
++        emptySummary: Int? = null,
++        enableUiOn: (() -> Boolean)? = null
++    ): ManagedPreference.PString {
++        val pref = ManagedPreference.PString(sharedPreferences, key, defaultValue)
++        val ui = ManagedPreferenceUi.Text(title, key, defaultValue, emptySummary, enableUiOn)
++        pref.register()
++        ui.registerUi()
++        return pref
++    }
++
+     protected fun int(
+         @StringRes
+         title: Int,
+@@ -153,4 +169,4 @@ abstract class ManagedPreferenceCategory(
+             })
+         }
+     }
+-}
+\ No newline at end of file
++}
+diff --git a/app/src/main/java/org/fcitx/fcitx5/android/data/prefs/ManagedPreferenceUi.kt b/app/src/main/java/org/fcitx/fcitx5/android/data/prefs/ManagedPreferenceUi.kt
+index c9a38b9..106ee07 100644
+--- a/app/src/main/java/org/fcitx/fcitx5/android/data/prefs/ManagedPreferenceUi.kt
++++ b/app/src/main/java/org/fcitx/fcitx5/android/data/prefs/ManagedPreferenceUi.kt
+@@ -126,6 +126,30 @@ abstract class ManagedPreferenceUi<T : Preference>(
+         }
+     }
+ 
++    class Text(
++        @StringRes
++        val title: Int,
++        key: String,
++        val defaultValue: String,
++        @StringRes
++        val emptySummary: Int? = null,
++        enableUiOn: (() -> Boolean)? = null
++    ) : ManagedPreferenceUi<EditTextPreference>(key, enableUiOn) {
++        override fun createUi(context: Context) = EditTextPreference(context).apply {
++            key = this@Text.key
++            isIconSpaceReserved = false
++            isSingleLineTitle = false
++            summaryProvider = Preference.SummaryProvider<EditTextPreference> { preference ->
++                preference.text?.takeIf { it.isNotBlank() }
++                    ?: this@Text.emptySummary?.let { context.getString(it) }
++                    ?: ""
++            }
++            setDefaultValue(this@Text.defaultValue)
++            setTitle(this@Text.title)
++            setDialogTitle(this@Text.title)
++        }
++    }
++
+     class SeekBarInt(
+         @StringRes
+         val title: Int,
+@@ -192,4 +216,4 @@ abstract class ManagedPreferenceUi<T : Preference>(
+             summaryProvider = TwinSeekBarPreference.SimpleSummaryProvider
+         }
+     }
+-}
+\ No newline at end of file
++}
+diff --git a/app/src/main/res/values-zh-rCN/strings.xml b/app/src/main/res/values-zh-rCN/strings.xml
+index 40ef2c9..1dae68c 100644
+--- a/app/src/main/res/values-zh-rCN/strings.xml
++++ b/app/src/main/res/values-zh-rCN/strings.xml
+@@ -1,7 +1,7 @@
+ <?xml version="1.0" encoding="utf-8"?>
+ <resources>
+     <string name="app_name_release">小企鹅输入法</string>
+-    <string name="app_name_debug">小企鹅输入法 (调试)</string>
++    <string name="app_name_debug">PalmForge 输入法（Fcitx5）</string>
+     <string name="save">保存</string>
+     <string name="input_methods">输入法</string>
+     <string name="add_input_method">添加输入法</string>
+@@ -321,4 +321,21 @@
+     <string name="keyboard_height_percent_base">键盘高度百分比</string>
+     <string name="display_metrics">显示指标 (Resources.getDisplayMetrics)</string>
+     <string name="real_size">真实尺寸 (Display.getRealSize)</string>
++    <string name="palmforge_clipboard_sync">PalmForge 剪贴板同步</string>
++    <string name="palmforge_clipboard_sync_enable">启用 PalmForge 剪贴板同步</string>
++    <string name="palmforge_clipboard_sync_summary">仅同步纯文本；需要将 Fcitx 设为当前输入法。</string>
++    <string name="palmforge_clipboard_sync_host">PalmForge 主机地址（留空自动搜索）</string>
++    <string name="palmforge_clipboard_sync_auto">局域网自动搜索</string>
++    <string name="palmforge_clipboard_sync_port">PalmForge 剪贴板端口</string>
++    <string name="palmforge_clipboard_sync_stop">停止</string>
++    <string name="palmforge_clipboard_sync_channel">PalmForge 剪贴板同步</string>
++    <string name="palmforge_clipboard_sync_channel_description">保持 PalmForge 剪贴板文本连接</string>
++    <string name="palmforge_clipboard_sync_starting">正在启动剪贴板同步…</string>
++    <string name="palmforge_clipboard_sync_searching">正在局域网搜索 PalmForge 主机…</string>
++    <string name="palmforge_clipboard_sync_connecting">正在连接 %1$s:%2$d…</string>
++    <string name="palmforge_clipboard_sync_connected">已连接 %1$s:%2$d</string>
++    <string name="palmforge_clipboard_sync_retrying">连接断开，正在重试…</string>
++    <string name="palmforge_clipboard_sync_denied">主机拒绝剪贴板：%1$s</string>
++    <string name="palmforge_clipboard_sync_too_large">剪贴板内容超过 64 KB，未同步</string>
++    <string name="palmforge_clipboard_sync_write_failed">写入手机剪贴板失败</string>
+ </resources>
+diff --git a/app/src/main/res/values/strings.xml b/app/src/main/res/values/strings.xml
+index fe1fd3a..854aee5 100644
+--- a/app/src/main/res/values/strings.xml
++++ b/app/src/main/res/values/strings.xml
+@@ -1,7 +1,7 @@
+ <?xml version="1.0" encoding="utf-8"?>
+ <resources>
+     <string name="app_name_release">Fcitx5</string>
+-    <string name="app_name_debug">Fcitx5 (Debug)</string>
++    <string name="app_name_debug">PalmForge IME (Fcitx5)</string>
+     <string name="save">Save</string>
+     <string name="input_methods">Input Methods</string>
+     <string name="add_input_method">Add Input Method</string>
+@@ -321,4 +321,21 @@
+     <string name="keyboard_height_percent_base">Keyboard height percent base</string>
+     <string name="display_metrics">Display metrics (Resources.getDisplayMetrics)</string>
+     <string name="real_size">Real size (Display.getRealSize)</string>
++    <string name="palmforge_clipboard_sync">PalmForge clipboard sync</string>
++    <string name="palmforge_clipboard_sync_enable">Enable PalmForge clipboard sync</string>
++    <string name="palmforge_clipboard_sync_summary">Plain text only. Requires Fcitx to be the current keyboard.</string>
++    <string name="palmforge_clipboard_sync_host">PalmForge host (blank = LAN auto-discovery)</string>
++    <string name="palmforge_clipboard_sync_auto">LAN auto-discovery</string>
++    <string name="palmforge_clipboard_sync_port">PalmForge clipboard TCP port</string>
++    <string name="palmforge_clipboard_sync_stop">Stop</string>
++    <string name="palmforge_clipboard_sync_channel">PalmForge clipboard sync</string>
++    <string name="palmforge_clipboard_sync_channel_description">Keeps the PalmForge clipboard text connection running</string>
++    <string name="palmforge_clipboard_sync_starting">Starting clipboard sync…</string>
++    <string name="palmforge_clipboard_sync_searching">Searching for a PalmForge host on the LAN…</string>
++    <string name="palmforge_clipboard_sync_connecting">Connecting to %1$s:%2$d…</string>
++    <string name="palmforge_clipboard_sync_connected">Connected to %1$s:%2$d</string>
++    <string name="palmforge_clipboard_sync_retrying">Disconnected; retrying…</string>
++    <string name="palmforge_clipboard_sync_denied">Host rejected clipboard: %1$s</string>
++    <string name="palmforge_clipboard_sync_too_large">Clipboard exceeds 64 KB and was not synced</string>
++    <string name="palmforge_clipboard_sync_write_failed">Unable to write to the phone clipboard</string>
+ </resources>
+diff --git a/gradle.properties b/gradle.properties
+index 6d7ce51..143b640 100644
+--- a/gradle.properties
++++ b/gradle.properties
+@@ -26,4 +26,9 @@ ksp.useKSP2=true
+ #buildABI=arm64-v8a
+ #buildVersionName=
+ #buildCommitHash=
+-#buildTimestamp=
+\ No newline at end of file
++#buildTimestamp=
++
++# Local PalmForge fork toolchain (matching the SDK components installed here).
++buildABI=arm64-v8a
++cmakeVersion=3.22.1
++ndkVersion=27.0.12077973
+diff --git a/settings.gradle.kts b/settings.gradle.kts
+index 7744dd6..270f4a6 100644
+--- a/settings.gradle.kts
++++ b/settings.gradle.kts
+@@ -25,13 +25,3 @@ include(":lib:libime")
+ include(":lib:fcitx5-chinese-addons")
+ include(":codegen")
+ include(":app")
+-include(":lib:plugin-base")
+-include(":plugin:anthy")
+-include(":plugin:clipboard-filter")
+-include(":plugin:unikey")
+-include(":plugin:rime")
+-include(":plugin:hangul")
+-include(":plugin:chewing")
+-include(":plugin:sayura")
+-include(":plugin:jyutping")
+-include(":plugin:thai")
+-- 
+2.56.1.windows.2
+
+From 462eb278d376230d9ebba682d29fec13560dcf6e Mon Sep 17 00:00:00 2001
+From: PalmForge <palmforge@local>
+Date: Fri, 1 Jan 2027 01:08:14 +0800
+Subject: [PATCH 2/3] fix: ensure clipboard sync after IME is woken
+
+When Android restarts the input method after reboot or process death, make sure the clipboard sync service is started again when the keyboard window is shown.
+---
+ .../palmforge/PalmForgeClipboardCoordinator.kt         | 10 ++++++++++
+ .../fcitx5/android/input/FcitxInputMethodService.kt    |  2 ++
+ 2 files changed, 12 insertions(+)
+
+diff --git a/app/src/main/java/org/fcitx/fcitx5/android/data/clipboard/palmforge/PalmForgeClipboardCoordinator.kt b/app/src/main/java/org/fcitx/fcitx5/android/data/clipboard/palmforge/PalmForgeClipboardCoordinator.kt
+index 36f3bd0..36a9ec2 100644
+--- a/app/src/main/java/org/fcitx/fcitx5/android/data/clipboard/palmforge/PalmForgeClipboardCoordinator.kt
++++ b/app/src/main/java/org/fcitx/fcitx5/android/data/clipboard/palmforge/PalmForgeClipboardCoordinator.kt
+@@ -68,6 +68,16 @@ object PalmForgeClipboardCoordinator {
+         }
+     }
+ 
++    /**
++     * The input method can be woken by the system without the settings app
++     * being opened (for example after a reboot).  When the keyboard window is
++     * shown is a good moment to make sure the sync service is alive again.
++     */
++    fun ensureStarted() {
++        if (!initialized) return
++        if (prefs.palmforgeSyncEnabled.getValue()) startService()
++    }
++
+     private fun scheduleRestart() {
+         if (!prefs.palmforgeSyncEnabled.getValue()) return
+         stopService()
+diff --git a/app/src/main/java/org/fcitx/fcitx5/android/input/FcitxInputMethodService.kt b/app/src/main/java/org/fcitx/fcitx5/android/input/FcitxInputMethodService.kt
+index 286c4f3..8370715 100644
+--- a/app/src/main/java/org/fcitx/fcitx5/android/input/FcitxInputMethodService.kt
++++ b/app/src/main/java/org/fcitx/fcitx5/android/input/FcitxInputMethodService.kt
+@@ -58,6 +58,7 @@ import org.fcitx.fcitx5.android.core.SubtypeManager
+ import org.fcitx.fcitx5.android.daemon.FcitxConnection
+ import org.fcitx.fcitx5.android.daemon.FcitxDaemon
+ import org.fcitx.fcitx5.android.data.InputFeedbacks
++import org.fcitx.fcitx5.android.data.clipboard.palmforge.PalmForgeClipboardCoordinator
+ import org.fcitx.fcitx5.android.data.prefs.AppPrefs
+ import org.fcitx.fcitx5.android.data.prefs.ManagedPreference
+ import org.fcitx.fcitx5.android.data.prefs.ManagedPreferenceProvider
+@@ -581,6 +582,7 @@ class FcitxInputMethodService : LifecycleInputMethodService() {
+ 
+     override fun onWindowShown() {
+         super.onWindowShown()
++        PalmForgeClipboardCoordinator.ensureStarted()
+         highlightColor =
+             styledColorOrDefault(android.R.attr.colorAccent, DefaultHighlightColor).alpha(0.4f)
+         InputFeedbacks.syncSystemPrefs()
+-- 
+2.56.1.windows.2
+
+From dbac9ae1d48b1fa6441df6fd5b756524b7985171 Mon Sep 17 00:00:00 2001
+From: PalmForge <palmforge@local>
+Date: Fri, 1 Jan 2027 01:09:49 +0800
+Subject: [PATCH 3/3] docs: record final clipboard-sync fork build
+
+---
+ PALMFORGE.md | 7 ++++++-
+ 1 file changed, 6 insertions(+), 1 deletion(-)
+
+diff --git a/PALMFORGE.md b/PALMFORGE.md
+index 35a51a6..efc9d13 100644
+--- a/PALMFORGE.md
++++ b/PALMFORGE.md
+@@ -24,6 +24,8 @@ PalmForge files carry the same license and SPDX headers.
+   - suppresses echoes with a last-known-value cache on both directions;
+   - discovers `PALMFORGE_DISCOVER_V2` hosts on UDP 47801 when the host field is
+     blank, otherwise connects to the configured host/port.
++- The sync service is also ensured when the IME window is shown, so Android can
++  bring it back after the app process was evicted or the phone rebooted.
+ - A `text` preference helper and `Text` preference UI for the host field.
+ - Debug-build label changed to `PalmForge IME (Fcitx5)`; the package remains
+   `org.fcitx.fcitx5.android.debug` and is installed separately from an official
+@@ -87,11 +89,14 @@ cd D:\workspace\PalmForge\apps\fcitx5-android
+ Output:
+ 
+ ```text
+-app/build/outputs/apk/debug/org.fcitx.fcitx5.android-cfafcc4-arm64-v8a-debug.apk
++app/build/outputs/apk/debug/org.fcitx.fcitx5.android-<git-short-hash>-arm64-v8a-debug.apk
+ ```
+ 
+ The APK is copied to `dist/palmforge-fcitx5-ime.apk` in the PalmForge repo.
+ 
++The installed build used here reports `versionName=462eb27` (the code commit
++that contains the clipboard service and the IME-window service check).
++
+ ## Enabling
+ 
+ 1. Install the APK.  On MIUI, `adb install -r --no-streaming <apk>` was needed;
+-- 
+2.56.1.windows.2
+

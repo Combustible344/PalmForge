@@ -1029,7 +1029,7 @@ pub fn run(ui: SharedUiState) -> Result<(), String> {
         make_label(
             instance,
             hwnd,
-            "剪贴板同步：需要独立的系统输入法，当前版本暂未实现。",
+            "剪贴板同步：由配套 Fcitx5 输入法提供（主机剪贴板端口 47802）。",
             left,
             s(506),
             content_width,
