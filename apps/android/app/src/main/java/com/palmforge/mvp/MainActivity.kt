@@ -71,6 +71,7 @@ class MainActivity : Activity() {
     private val activeModifiers = linkedSetOf<KeyDef>()
     private val comboKeys = mutableListOf<KeyDef>()
     private var comboMode = false
+    private var overlayTopInset = 0
 
     @Volatile
     private var connected = false
@@ -269,7 +270,18 @@ class MainActivity : Activity() {
             }
         }
         val widthDp = resources.displayMetrics.widthPixels / resources.displayMetrics.density
-        val statusTopMargin = if (widthDp < 400f) dp(64) else dp(20)
+        val statusTopMargin = if (widthDp < 400f) {
+            dp(STATUS_TOP_MARGIN_NARROW_DP)
+        } else {
+            dp(STATUS_TOP_MARGIN_DP)
+        }
+        // Everything below the top controls fills only the space underneath
+        // them. This keeps the three buttons and status visible and stops the
+        // quick keyboard (and the system IME beneath it) from covering them.
+        overlayTopInset = maxOf(
+            dp(TOP_BUTTON_MARGIN_DP + TOP_BUTTON_SIZE_DP + TOP_CONTROLS_GAP_DP),
+            statusTopMargin + dp(STATUS_TEXT_CLEARANCE_DP + TOP_CONTROLS_GAP_DP)
+        )
         root.addView(
             statusView,
             FrameLayout.LayoutParams(WRAP, WRAP, Gravity.TOP or Gravity.CENTER_HORIZONTAL).apply {
@@ -284,8 +296,12 @@ class MainActivity : Activity() {
         micButton.setOnTouchListener { _, event -> handleMicTouch(event) }
         root.addView(
             micButton,
-            FrameLayout.LayoutParams(dp(46), dp(46), Gravity.TOP or Gravity.END).apply {
-                topMargin = dp(14)
+            FrameLayout.LayoutParams(
+                dp(TOP_BUTTON_SIZE_DP),
+                dp(TOP_BUTTON_SIZE_DP),
+                Gravity.TOP or Gravity.END
+            ).apply {
+                topMargin = dp(TOP_BUTTON_MARGIN_DP)
                 rightMargin = dp(118)
             }
         )
@@ -295,8 +311,12 @@ class MainActivity : Activity() {
         }
         root.addView(
             settingsButton,
-            FrameLayout.LayoutParams(dp(46), dp(46), Gravity.TOP or Gravity.END).apply {
-                topMargin = dp(14)
+            FrameLayout.LayoutParams(
+                dp(TOP_BUTTON_SIZE_DP),
+                dp(TOP_BUTTON_SIZE_DP),
+                Gravity.TOP or Gravity.END
+            ).apply {
+                topMargin = dp(TOP_BUTTON_MARGIN_DP)
                 rightMargin = dp(14)
             }
         )
@@ -306,20 +326,30 @@ class MainActivity : Activity() {
         }
         root.addView(
             keyboardButton,
-            FrameLayout.LayoutParams(dp(46), dp(46), Gravity.TOP or Gravity.END).apply {
-                topMargin = dp(14)
+            FrameLayout.LayoutParams(
+                dp(TOP_BUTTON_SIZE_DP),
+                dp(TOP_BUTTON_SIZE_DP),
+                Gravity.TOP or Gravity.END
+            ).apply {
+                topMargin = dp(TOP_BUTTON_MARGIN_DP)
                 rightMargin = dp(66)
             }
         )
 
         settingsOverlay = buildSettingsOverlay()
-        root.addView(settingsOverlay, FrameLayout.LayoutParams(MATCH, MATCH))
+        root.addView(settingsOverlay, overlayLayoutParams())
         keyboardOverlay = buildKeyboardOverlay()
-        root.addView(keyboardOverlay, FrameLayout.LayoutParams(MATCH, MATCH))
+        root.addView(keyboardOverlay, overlayLayoutParams())
         connectOverlay = buildConnectOverlay()
-        root.addView(connectOverlay, FrameLayout.LayoutParams(MATCH, MATCH))
+        root.addView(connectOverlay, overlayLayoutParams())
 
         return root
+    }
+
+    private fun overlayLayoutParams(): FrameLayout.LayoutParams {
+        return FrameLayout.LayoutParams(MATCH, MATCH).apply {
+            topMargin = overlayTopInset
+        }
     }
 
     private fun buildInstructionsCard(): TextView {
@@ -1616,6 +1646,12 @@ class MainActivity : Activity() {
         private const val MIC_HOLD_MIN_MS = 150L
         private const val MIC_HOLD_MAX_MS = 800L
         private const val MIC_HOLD_STEP_MS = 10L
+        private const val TOP_BUTTON_MARGIN_DP = 14
+        private const val TOP_BUTTON_SIZE_DP = 46
+        private const val TOP_CONTROLS_GAP_DP = 8
+        private const val STATUS_TOP_MARGIN_DP = 20
+        private const val STATUS_TOP_MARGIN_NARROW_DP = 64
+        private const val STATUS_TEXT_CLEARANCE_DP = 30
         private val MATCH = ViewGroup.LayoutParams.MATCH_PARENT
         private val WRAP = ViewGroup.LayoutParams.WRAP_CONTENT
 
