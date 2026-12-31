@@ -1,7 +1,7 @@
 # PalmForge（掌边）蓝图
 
 > **状态：MVP 抢先体验已可运行（Windows 主机 + Android 掌端）· 2026-12-31**  
-> 当前原型已含触控板、快捷键盘、手机麦克风（暂用 VB-CABLE 桥接为系统输入）、原生控制窗口、系统托盘、局域网自动发现，以及抽离为独立项目的共享剪贴板模块（自建 Broker + Windows/Fcitx 客户端，文本与图片房间容器）；蓝牙中继、自研虚拟麦克风驱动、加密配对与工业稳定尚未实现。  
+> 当前原型已含触控板、快捷键盘、手机麦克风（暂用 VB-CABLE 桥接为系统输入）、原生控制窗口、系统托盘与局域网自动发现；蓝牙中继、自研虚拟麦克风驱动、加密配对与工业稳定也尚未实现。  
 > 快速启动见 [QUICKSTART.md](QUICKSTART.md)。
 
 **一句话：把 Android 手机变成 Windows 电脑掌边的低延迟触控板、软键盘、麦克风和蓝牙键鼠中继。**
@@ -100,9 +100,6 @@ flowchart LR
 | [04 · 蓝牙中继设计](docs/04-bluetooth-relay.md) | 设备类别可行性、HID 捕获模式、BLE GATT 扩展路径、蓝牙音频为何后置、P0 验证 |
 | [05 · 扩展机制](docs/05-extensions.md) | 内部契约、v1.1 沙箱扩展、权限模型、声明式 UI、跨端与 BLE 适配、阶段验收 |
 | [06 · 路线图、风险与验收](docs/06-roadmap-risks.md) | P0–M4 阶段与出口条件、参考环境、验收用例、风险登记、待确认决策、v1.0 完成定义 |
-| [07 · Fcitx5 剪贴板同步 fork](docs/07-fcitx5-clipboard-fork.md) | Android 输入法客户端、共享容器界面、通知行为、构建与真机验证边界 |
-| [clipboard-sync 模块](clipboard-sync/README.md) | 独立协议、Broker、Windows 客户端、房间容器顺序/删除/重连规则 |
-| [clipboard-sync 部署](clipboard-sync/DEPLOY.md) | 云服务器 Docker/systemd 部署、客户端配置、自用安全边界 |
 
 ## 建议的下一步
 

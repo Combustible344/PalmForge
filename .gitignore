@@ -7,10 +7,3 @@
 /.idea/
 *.iml
 
-# Nested upstream fork (fcitx5-android) with its own history; the main repo
-# stores a reproducible patch in patches/fcitx5-palmforge-clipboard.patch.
-/apps/fcitx5-android/
-
-# Independent clipboard module build output and runtime room state.
-/clipboard-sync/target/
-/clipboard-sync/data/

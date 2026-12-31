@@ -1,8 +1,0 @@
-[workspace]
-resolver = "2"
-members = [
-    "crates/protocol",
-    "crates/broker",
-    "crates/windows-agent",
-]
-

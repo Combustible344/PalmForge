@@ -1,12 +1,11 @@
 use crate::SharedUiState;
-use crate::clipboard_runtime::{self, ClipboardView, HostSettings};
 use std::ffi::c_void;
 use std::fs::{self, File};
 use std::io::{self, Cursor};
 use std::mem::size_of;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
-use std::sync::{Mutex, OnceLock};
+use std::sync::OnceLock;
 
 const VBCABLE_ZIP: &[u8] =
     include_bytes!("../resources/vbcable/VBCABLE_Driver_Pack46.zip");
@@ -20,16 +19,6 @@ static INSTALL_HINT_LABEL: AtomicIsize = AtomicIsize::new(0);
 static MAIN_WINDOW: AtomicIsize = AtomicIsize::new(0);
 static TRAY_ICON: AtomicIsize = AtomicIsize::new(0);
 static TRAY_ADDED: AtomicBool = AtomicBool::new(false);
-static MAIN_CLIPBOARD_STATUS_LABEL: AtomicIsize = AtomicIsize::new(0);
-static CLIPBOARD_WINDOW: AtomicIsize = AtomicIsize::new(0);
-static CLIPBOARD_STATUS_LABEL: AtomicIsize = AtomicIsize::new(0);
-static CLIPBOARD_SERVICE_EDIT: AtomicIsize = AtomicIsize::new(0);
-static CLIPBOARD_ROOM_EDIT: AtomicIsize = AtomicIsize::new(0);
-static CLIPBOARD_DEVICE_EDIT: AtomicIsize = AtomicIsize::new(0);
-static CLIPBOARD_ENABLED_CHECK: AtomicIsize = AtomicIsize::new(0);
-static CLIPBOARD_LISTBOX: AtomicIsize = AtomicIsize::new(0);
-static CLIPBOARD_LIST_SIGNATURE: Mutex<Option<String>> = Mutex::new(None);
-static CLIPBOARD_ENTRY_IDS: Mutex<Vec<String>> = Mutex::new(Vec::new());
 
 type Hwnd = *mut c_void;
 type Hinstance = *mut c_void;
@@ -47,18 +36,11 @@ const WS_MINIMIZEBOX: u32 = 0x0002_0000;
 const WS_CHILD: u32 = 0x4000_0000;
 const WS_VISIBLE: u32 = 0x1000_0000;
 const WS_TABSTOP: u32 = 0x0001_0000;
-const WS_VSCROLL: u32 = 0x0020_0000;
-const WS_BORDER: u32 = 0x0080_0000;
-const WS_EX_CLIENTEDGE: u32 = 0x0000_0200;
 
 const SS_LEFT: u32 = 0x0000_0000;
 const SS_NOPREFIX: u32 = 0x0000_0080;
 const BS_PUSHBUTTON: u32 = 0x0000_0000;
 const BS_DEFPUSHBUTTON: u32 = 0x0000_0001;
-const BS_AUTOCHECKBOX: u32 = 0x0000_0003;
-const ES_AUTOHSCROLL: u32 = 0x0000_0080;
-const LBS_NOTIFY: u32 = 0x0000_0001;
-const LBS_NOINTEGRALHEIGHT: u32 = 0x0000_0100;
 
 const SW_SHOW: i32 = 5;
 const SW_HIDE: i32 = 0;
@@ -75,35 +57,16 @@ const WM_LBUTTONDBLCLK: u32 = 0x0203;
 const WM_RBUTTONUP: u32 = 0x0205;
 const WM_TRAY_CALLBACK: u32 = 0x8000 + 1;
 
-const LB_ADDSTRING: u32 = 0x0180;
-const LB_RESETCONTENT: u32 = 0x0184;
-const LB_SETCURSEL: u32 = 0x0186;
-const LB_GETCURSEL: u32 = 0x0188;
-const BM_GETCHECK: u32 = 0x00F0;
-const BM_SETCHECK: u32 = 0x00F1;
-const BST_CHECKED: isize = 1;
-
 const MB_OK: u32 = 0x0000_0000;
 const MB_ICONERROR: u32 = 0x0000_0010;
 const MB_ICONINFORMATION: u32 = 0x0000_0040;
-const MB_ICONQUESTION: u32 = 0x0000_0020;
-const MB_YESNO: u32 = 0x0000_0004;
-const IDYES: isize = 6;
 
 const ID_INSTALL: usize = 1001;
 const ID_SOUND_SETTINGS: usize = 1002;
 const ID_EXIT: usize = 1003;
-const ID_CLIPBOARD_OPEN: usize = 1004;
 const ID_TRAY_OPEN: usize = 2001;
 const ID_TRAY_EXIT: usize = 2002;
 const TIMER_ID: usize = 1;
-
-const ID_CB_APPLY: usize = 3001;
-const ID_CB_COPY_SELECTED: usize = 3002;
-const ID_CB_DELETE_SELECTED: usize = 3003;
-const ID_CB_CLEAR: usize = 3004;
-const ID_CB_CLOSE: usize = 3005;
-const ID_CB_LISTBOX: usize = 3006;
 
 const SM_CXICON: i32 = 11;
 const SM_CXSMICON: i32 = 49;
@@ -214,7 +177,6 @@ unsafe extern "system" {
     fn PostQuitMessage(exit_code: i32);
     fn SendMessageW(hwnd: Hwnd, msg: u32, wparam: usize, lparam: isize) -> isize;
     fn SetWindowTextW(hwnd: Hwnd, text: *const u16) -> i32;
-    fn GetWindowTextW(hwnd: Hwnd, text: *mut u16, max_count: i32) -> i32;
     fn SetTimer(hwnd: Hwnd, id: usize, elapse: u32, timer_proc: *const c_void) -> usize;
     fn LoadCursorW(instance: Hinstance, cursor_name: *const u16) -> Hcursor;
     fn LoadIconW(instance: Hinstance, icon_name: *const u16) -> Hicon;
@@ -506,11 +468,11 @@ fn set_label(handle: &AtomicIsize, text: &str) {
     }
 }
 
-unsafe fn message_box(owner: Hwnd, text: &str, caption: &str, flags: u32) -> i32 {
+unsafe fn message_box(owner: Hwnd, text: &str, caption: &str, flags: u32) {
     let text = wide(text);
     let caption = wide(caption);
     unsafe {
-        MessageBoxW(owner, text.as_ptr(), caption.as_ptr(), flags)
+        MessageBoxW(owner, text.as_ptr(), caption.as_ptr(), flags);
     }
 }
 
@@ -602,762 +564,6 @@ unsafe fn make_button(
     hwnd
 }
 
-unsafe fn make_edit(
-    instance: Hinstance,
-    parent: Hwnd,
-    text: &str,
-    x: i32,
-    y: i32,
-    width: i32,
-    height: i32,
-    font: Hfont,
-) -> Hwnd {
-    let class_name = wide("EDIT");
-    let text = wide(text);
-    let hwnd = unsafe {
-        CreateWindowExW(
-            WS_EX_CLIENTEDGE,
-            class_name.as_ptr(),
-            text.as_ptr(),
-            WS_CHILD | WS_VISIBLE | WS_TABSTOP | ES_AUTOHSCROLL,
-            x,
-            y,
-            width,
-            height,
-            parent,
-            std::ptr::null_mut(),
-            instance,
-            std::ptr::null_mut(),
-        )
-    };
-    if !hwnd.is_null() {
-        unsafe {
-            SendMessageW(hwnd, WM_SETFONT, font as usize, 1);
-        }
-    }
-    hwnd
-}
-
-unsafe fn make_checkbox(
-    instance: Hinstance,
-    parent: Hwnd,
-    text: &str,
-    id: usize,
-    x: i32,
-    y: i32,
-    width: i32,
-    height: i32,
-    font: Hfont,
-) -> Hwnd {
-    let class_name = wide("BUTTON");
-    let text = wide(text);
-    let hwnd = unsafe {
-        CreateWindowExW(
-            0,
-            class_name.as_ptr(),
-            text.as_ptr(),
-            WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_AUTOCHECKBOX,
-            x,
-            y,
-            width,
-            height,
-            parent,
-            id as Hmenu,
-            instance,
-            std::ptr::null_mut(),
-        )
-    };
-    if !hwnd.is_null() {
-        unsafe {
-            SendMessageW(hwnd, WM_SETFONT, font as usize, 1);
-        }
-    }
-    hwnd
-}
-
-unsafe fn make_listbox(
-    instance: Hinstance,
-    parent: Hwnd,
-    id: usize,
-    x: i32,
-    y: i32,
-    width: i32,
-    height: i32,
-    font: Hfont,
-) -> Hwnd {
-    let class_name = wide("LISTBOX");
-    let empty = wide("");
-    let hwnd = unsafe {
-        CreateWindowExW(
-            WS_EX_CLIENTEDGE,
-            class_name.as_ptr(),
-            empty.as_ptr(),
-            WS_CHILD
-                | WS_VISIBLE
-                | WS_TABSTOP
-                | WS_BORDER
-                | WS_VSCROLL
-                | LBS_NOTIFY
-                | LBS_NOINTEGRALHEIGHT,
-            x,
-            y,
-            width,
-            height,
-            parent,
-            id as Hmenu,
-            instance,
-            std::ptr::null_mut(),
-        )
-    };
-    if !hwnd.is_null() {
-        unsafe {
-            SendMessageW(hwnd, WM_SETFONT, font as usize, 1);
-        }
-    }
-    hwnd
-}
-
-fn get_control_text(handle: &AtomicIsize) -> String {
-    let raw = handle.load(Ordering::Relaxed);
-    if raw == 0 {
-        return String::new();
-    }
-    let mut buffer = [0u16; 1024];
-    let length = unsafe { GetWindowTextW(raw as Hwnd, buffer.as_mut_ptr(), buffer.len() as i32) };
-    if length <= 0 {
-        return String::new();
-    }
-    String::from_utf16_lossy(&buffer[..length as usize])
-}
-
-fn set_control_text(handle: &AtomicIsize, text: &str) {
-    let raw = handle.load(Ordering::Relaxed);
-    if raw == 0 {
-        return;
-    }
-    let text = wide(text);
-    unsafe {
-        SetWindowTextW(raw as Hwnd, text.as_ptr());
-    }
-}
-
-fn main_clipboard_summary(view: &ClipboardView) -> String {
-    if !view.enabled {
-        "共享剪贴板：未启用".to_string()
-    } else if view.connected {
-        format!("共享剪贴板：已连接 · 容器 {} 条", view.entries.len())
-    } else {
-        format!("共享剪贴板：{}", view.status)
-    }
-}
-
-fn populate_clipboard_fields() {
-    let settings = clipboard_runtime::current_settings();
-    set_control_text(&CLIPBOARD_SERVICE_EDIT, &settings.clipboard_service);
-    set_control_text(&CLIPBOARD_ROOM_EDIT, &settings.clipboard_room);
-    set_control_text(&CLIPBOARD_DEVICE_EDIT, &settings.clipboard_device);
-    let check = CLIPBOARD_ENABLED_CHECK.load(Ordering::Relaxed);
-    if check != 0 {
-        unsafe {
-            SendMessageW(
-                check as Hwnd,
-                BM_SETCHECK,
-                if settings.clipboard_enabled {
-                    BST_CHECKED as usize
-                } else {
-                    0
-                },
-                0,
-            );
-        }
-    }
-}
-
-fn refresh_clipboard_window(view: &ClipboardView, force_list: bool) {
-    if CLIPBOARD_WINDOW.load(Ordering::Relaxed) == 0 {
-        return;
-    }
-    let status = if !view.enabled {
-        "未启用。勾选启用并填写服务者地址后，主机才会启动独立剪贴板模块。".to_string()
-    } else if view.connected {
-        let names = if view.client_names.is_empty() {
-            "无".to_string()
-        } else {
-            view.client_names.join("、")
-        };
-        format!(
-            "已连接服务者 {} · 房间 {} · 在线 {} 台（{}）· 容器 {} 条",
-            view.service,
-            view.room,
-            view.client_names.len(),
-            names,
-            view.entries.len()
-        )
-    } else {
-        format!(
-            "{} · 服务者 {} · 房间 {}",
-            view.status, view.service, view.room
-        )
-    };
-    set_label(&CLIPBOARD_STATUS_LABEL, &status);
-
-    let id_join = view
-        .entries
-        .iter()
-        .map(|entry| entry.id.as_str())
-        .collect::<Vec<_>>()
-        .join("\u{1f}");
-    let signature = format!(
-        "{}|{}|{}|{}|{}|{}",
-        view.enabled,
-        view.connected,
-        view.service,
-        view.room,
-        view.entries.len(),
-        id_join
-    );
-    let changed = {
-        let mut previous = CLIPBOARD_LIST_SIGNATURE
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        if !force_list && previous.as_deref() == Some(signature.as_str()) {
-            false
-        } else {
-            *previous = Some(signature);
-            true
-        }
-    };
-    if !changed {
-        return;
-    }
-    let listbox = CLIPBOARD_LISTBOX.load(Ordering::Relaxed);
-    if listbox == 0 {
-        return;
-    }
-    let previous_id = {
-        let ids = CLIPBOARD_ENTRY_IDS
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        let selected = unsafe { SendMessageW(listbox as Hwnd, LB_GETCURSEL, 0, 0) };
-        if selected >= 0 {
-            ids.get(selected as usize).cloned()
-        } else {
-            None
-        }
-    };
-
-    unsafe {
-        SendMessageW(listbox as Hwnd, LB_RESETCONTENT, 0, 0);
-    }
-    let mut ids = Vec::with_capacity(view.entries.len());
-    for entry in &view.entries {
-        let kind = match entry.kind.as_str() {
-            "text" => "[文本]",
-            "image" => "[图片]",
-            _ => "[其他]",
-        };
-        let origin = if entry.origin_name.trim().is_empty() {
-            &entry.origin_id
-        } else {
-            &entry.origin_name
-        };
-        let row = format!(
-            "{} {}{}    — {}",
-            if entry.is_head { "▶" } else { " " },
-            kind,
-            if entry.kind == "text" || entry.kind == "image" {
-                format!(" {}", entry.preview)
-            } else {
-                format!(" {}", entry.mime)
-            },
-            origin
-        );
-        ids.push(entry.id.clone());
-        let row = wide(&row);
-        unsafe {
-            SendMessageW(
-                listbox as Hwnd,
-                LB_ADDSTRING,
-                0,
-                row.as_ptr() as isize,
-            );
-        }
-    }
-    *CLIPBOARD_ENTRY_IDS
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner()) = ids.clone();
-    if let Some(previous_id) = previous_id {
-        if let Some(index) = ids.iter().position(|id| id == &previous_id) {
-            unsafe {
-                SendMessageW(listbox as Hwnd, LB_SETCURSEL, index, 0);
-            }
-        }
-    }
-}
-
-fn show_clipboard_window() {
-    let window = CLIPBOARD_WINDOW.load(Ordering::Relaxed);
-    if window == 0 {
-        return;
-    }
-    populate_clipboard_fields();
-    let view = clipboard_runtime::view();
-    refresh_clipboard_window(&view, true);
-    unsafe {
-        ShowWindow(window as Hwnd, SW_SHOW);
-        SetForegroundWindow(window as Hwnd);
-    }
-}
-
-fn show_information(owner: Hwnd, message: &str) {
-    unsafe {
-        message_box(owner, message, "共享剪贴板", MB_OK | MB_ICONINFORMATION);
-    }
-}
-
-fn show_clipboard_error(owner: Hwnd, message: &str) {
-    unsafe {
-        message_box(owner, message, "共享剪贴板", MB_OK | MB_ICONERROR);
-    }
-}
-
-fn selected_entry_id() -> Option<String> {
-    let listbox = CLIPBOARD_LISTBOX.load(Ordering::Relaxed);
-    if listbox == 0 {
-        return None;
-    }
-    let index = unsafe { SendMessageW(listbox as Hwnd, LB_GETCURSEL, 0, 0) };
-    if index < 0 {
-        return None;
-    }
-    let ids = CLIPBOARD_ENTRY_IDS
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner());
-    ids.get(index as usize).cloned()
-}
-
-fn copy_selected_clipboard_entry(owner: Hwnd) {
-    let Some(id) = selected_entry_id() else {
-        show_information(owner, "请先在共享容器列表中选择一个条目。");
-        return;
-    };
-    if let Err(error) = clipboard_runtime::select_entry(&id) {
-        show_clipboard_error(owner, &error);
-    }
-}
-
-fn delete_selected_clipboard_entry(owner: Hwnd) {
-    let Some(id) = selected_entry_id() else {
-        show_information(owner, "请先在共享容器列表中选择一个条目。");
-        return;
-    };
-    let answer = unsafe {
-        message_box(
-            owner,
-            "删除选中的共享条目？\n删除会同步给房间内的所有设备。",
-            "共享剪贴板",
-            MB_YESNO | MB_ICONQUESTION,
-        )
-    };
-    if answer != IDYES as i32 {
-        return;
-    }
-    if let Err(error) = clipboard_runtime::delete_entry(&id) {
-        show_clipboard_error(owner, &error);
-    }
-}
-
-fn clear_shared_clipboard(owner: Hwnd) {
-    let answer = unsafe {
-        message_box(
-            owner,
-            "清空共享容器中的全部条目？\n清空会同步给房间内的所有设备，且无法恢复。",
-            "共享剪贴板",
-            MB_YESNO | MB_ICONQUESTION,
-        )
-    };
-    if answer != IDYES as i32 {
-        return;
-    }
-    if let Err(error) = clipboard_runtime::clear() {
-        show_clipboard_error(owner, &error);
-    }
-}
-
-fn apply_clipboard_settings(owner: Hwnd) {
-    let enabled = CLIPBOARD_ENABLED_CHECK.load(Ordering::Relaxed);
-    let enabled = enabled != 0
-        && unsafe { SendMessageW(enabled as Hwnd, BM_GETCHECK, 0, 0) } == BST_CHECKED;
-    let settings = HostSettings {
-        clipboard_enabled: enabled,
-        clipboard_service: get_control_text(&CLIPBOARD_SERVICE_EDIT),
-        clipboard_room: get_control_text(&CLIPBOARD_ROOM_EDIT),
-        clipboard_device: get_control_text(&CLIPBOARD_DEVICE_EDIT),
-    };
-    match clipboard_runtime::apply_settings(settings) {
-        Ok(()) => {
-            populate_clipboard_fields();
-            let view = clipboard_runtime::view();
-            refresh_clipboard_window(&view, true);
-        }
-        Err(error) => show_clipboard_error(owner, &error),
-    }
-}
-
-unsafe extern "system" fn window_proc_clipboard(
-    hwnd: Hwnd,
-    msg: u32,
-    wparam: usize,
-    lparam: isize,
-) -> isize {
-    match msg {
-        WM_COMMAND => {
-            let id = wparam & 0xFFFF;
-            match id {
-                ID_CB_APPLY => {
-                    apply_clipboard_settings(hwnd);
-                    0
-                }
-                ID_CB_COPY_SELECTED => {
-                    copy_selected_clipboard_entry(hwnd);
-                    0
-                }
-                ID_CB_DELETE_SELECTED => {
-                    delete_selected_clipboard_entry(hwnd);
-                    0
-                }
-                ID_CB_CLEAR => {
-                    clear_shared_clipboard(hwnd);
-                    0
-                }
-                ID_CB_CLOSE => {
-                    unsafe {
-                        ShowWindow(hwnd, SW_HIDE);
-                    }
-                    0
-                }
-                _ => unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) },
-            }
-        }
-        WM_CTLCOLORSTATIC => {
-            unsafe {
-                SetBkMode(wparam as Hdc, TRANSPARENT);
-            }
-            unsafe { GetSysColorBrush(COLOR_WINDOW) as isize }
-        }
-        WM_CLOSE => {
-            unsafe {
-                ShowWindow(hwnd, SW_HIDE);
-            }
-            0
-        }
-        _ => unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) },
-    }
-}
-
-unsafe fn create_clipboard_window(
-    instance: Hinstance,
-    owner: Hwnd,
-    font_title: Hfont,
-    font_body: Hfont,
-    font_body_bold: Hfont,
-    font_small: Hfont,
-    font_button: Hfont,
-    scale: f32,
-) -> Result<Hwnd, String> {
-    let s = |value: i32| -> i32 { (value as f32 * scale).round() as i32 };
-    let class_name = wide("PalmForgeClipboardUi");
-    let class = WndClassExW {
-        cb_size: size_of::<WndClassExW>() as u32,
-        style: 0,
-        lpfn_wnd_proc: Some(window_proc_clipboard),
-        cb_cls_extra: 0,
-        cb_wnd_extra: 0,
-        h_instance: instance,
-        h_icon: std::ptr::null_mut(),
-        h_cursor: std::ptr::null_mut(),
-        hbr_background: unsafe { GetSysColorBrush(COLOR_WINDOW) },
-        lpsz_menu_name: std::ptr::null(),
-        lpsz_class_name: class_name.as_ptr(),
-        h_icon_sm: std::ptr::null_mut(),
-    };
-    if unsafe { RegisterClassExW(&class) } == 0 {
-        return Err("RegisterClassExW 失败".to_string());
-    }
-    let style = WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU;
-    let mut rect = Rect {
-        left: 0,
-        top: 0,
-        right: s(660),
-        bottom: s(560),
-    };
-    unsafe {
-        AdjustWindowRectEx(&mut rect, style, 0, 0);
-    }
-    let window_width = rect.right - rect.left;
-    let window_height = rect.bottom - rect.top;
-    let x = (unsafe { GetSystemMetrics(0) } - window_width) / 2;
-    let y = (unsafe { GetSystemMetrics(1) } - window_height) / 2;
-    let title = wide("PalmForge · 共享剪贴板");
-    let hwnd = unsafe {
-        CreateWindowExW(
-            0,
-            class_name.as_ptr(),
-            title.as_ptr(),
-            style,
-            x,
-            y,
-            window_width,
-            window_height,
-            owner,
-            std::ptr::null_mut(),
-            instance,
-            std::ptr::null_mut(),
-        )
-    };
-    if hwnd.is_null() {
-        return Err("CreateWindowExW 失败（共享剪贴板窗口）".to_string());
-    }
-
-    let left = s(28);
-    let content_width = s(604);
-    unsafe {
-        make_label(
-            instance,
-            hwnd,
-            "共享剪贴板",
-            left,
-            s(16),
-            content_width,
-            s(34),
-            font_title,
-        );
-        make_label(
-            instance,
-            hwnd,
-            "独立模块 · 房间容器按加入顺序合并；新复制插到最前；事件广播，不轮询。",
-            left,
-            s(50),
-            content_width,
-            s(22),
-            font_small,
-        );
-    }
-    let status = unsafe {
-        make_label(
-            instance,
-            hwnd,
-            "未启用",
-            left,
-            s(76),
-            content_width,
-            s(38),
-            font_body,
-        )
-    };
-    CLIPBOARD_STATUS_LABEL.store(status as isize, Ordering::Relaxed);
-
-    unsafe {
-        make_label(
-            instance,
-            hwnd,
-            "服务者地址",
-            left,
-            s(128),
-            s(72),
-            s(22),
-            font_small,
-        );
-    }
-    let service = unsafe {
-        make_edit(
-            instance,
-            hwnd,
-            "",
-            s(100),
-            s(122),
-            s(158),
-            s(26),
-            font_body,
-        )
-    };
-    CLIPBOARD_SERVICE_EDIT.store(service as isize, Ordering::Relaxed);
-    unsafe {
-        make_label(
-            instance,
-            hwnd,
-            "房间",
-            s(270),
-            s(128),
-            s(36),
-            s(22),
-            font_small,
-        );
-    }
-    let room = unsafe {
-        make_edit(
-            instance,
-            hwnd,
-            "",
-            s(306),
-            s(122),
-            s(80),
-            s(26),
-            font_body,
-        )
-    };
-    CLIPBOARD_ROOM_EDIT.store(room as isize, Ordering::Relaxed);
-    unsafe {
-        make_label(
-            instance,
-            hwnd,
-            "设备名",
-            s(398),
-            s(128),
-            s(50),
-            s(22),
-            font_small,
-        );
-    }
-    let device = unsafe {
-        make_edit(
-            instance,
-            hwnd,
-            "",
-            s(450),
-            s(122),
-            s(100),
-            s(26),
-            font_body,
-        )
-    };
-    CLIPBOARD_DEVICE_EDIT.store(device as isize, Ordering::Relaxed);
-
-    let enabled = unsafe {
-        make_checkbox(
-            instance,
-            hwnd,
-            "随主机启动剪贴板模块",
-            ID_CB_CLOSE + 100,
-            left,
-            s(156),
-            s(260),
-            s(28),
-            font_body,
-        )
-    };
-    CLIPBOARD_ENABLED_CHECK.store(enabled as isize, Ordering::Relaxed);
-    unsafe {
-        make_button(
-            instance,
-            hwnd,
-            "保存并应用",
-            ID_CB_APPLY,
-            s(486),
-            s(152),
-            s(146),
-            s(32),
-            font_button,
-            true,
-        );
-        make_label(
-            instance,
-            hwnd,
-            "启用后主机会按需启动独立 Windows 客户端；关闭时不会访问系统剪贴板。",
-            left,
-            s(186),
-            content_width,
-            s(22),
-            font_small,
-        );
-        make_label(
-            instance,
-            hwnd,
-            "共享容器 · 最新在前（选中条目后可复制到本机或删除）",
-            left,
-            s(212),
-            content_width,
-            s(24),
-            font_body_bold,
-        );
-    }
-    let listbox = unsafe {
-        make_listbox(
-            instance,
-            hwnd,
-            ID_CB_LISTBOX,
-            left,
-            s(240),
-            content_width,
-            s(196),
-            font_small,
-        )
-    };
-    CLIPBOARD_LISTBOX.store(listbox as isize, Ordering::Relaxed);
-    unsafe {
-        make_button(
-            instance,
-            hwnd,
-            "复制到电脑剪贴板",
-            ID_CB_COPY_SELECTED,
-            left,
-            s(446),
-            s(160),
-            s(34),
-            font_button,
-            false,
-        );
-        make_button(
-            instance,
-            hwnd,
-            "删除选中条目",
-            ID_CB_DELETE_SELECTED,
-            s(196),
-            s(446),
-            s(146),
-            s(34),
-            font_button,
-            false,
-        );
-        make_button(
-            instance,
-            hwnd,
-            "清空容器",
-            ID_CB_CLEAR,
-            s(350),
-            s(446),
-            s(110),
-            s(34),
-            font_button,
-            false,
-        );
-        make_button(
-            instance,
-            hwnd,
-            "关闭窗口",
-            ID_CB_CLOSE,
-            s(468),
-            s(446),
-            s(164),
-            s(34),
-            font_button,
-            false,
-        );
-        make_label(
-            instance,
-            hwnd,
-            "复制历史条目只会写入本机剪贴板，不会在容器中新增条目；删除/清空会同步到房间内所有设备。",
-            left,
-            s(494),
-            content_width,
-            s(40),
-            font_small,
-        );
-    }
-    populate_clipboard_fields();
-    Ok(hwnd)
-}
-
 unsafe fn update_labels() {
     let Some(shared) = UI_STATE.get() else {
         return;
@@ -1388,13 +594,6 @@ unsafe fn update_labels() {
         None => "PalmForge · 等待手机连接".to_string(),
     };
     update_tray_tip(&tray_text);
-
-    let clipboard_view = clipboard_runtime::view();
-    set_label(
-        &MAIN_CLIPBOARD_STATUS_LABEL,
-        &main_clipboard_summary(&clipboard_view),
-    );
-    refresh_clipboard_window(&clipboard_view, false);
 
     let device_text = match crate::audio::detect_cable_input() {
         Some(_) => {
@@ -1435,10 +634,6 @@ unsafe extern "system" fn window_proc(
                     }
                     0
                 }
-                ID_CLIPBOARD_OPEN => {
-                    show_clipboard_window();
-                    0
-                }
                 ID_EXIT => {
                     unsafe {
                         DestroyWindow(hwnd);
@@ -1457,10 +652,6 @@ unsafe extern "system" fn window_proc(
         WM_CLOSE => {
             let tray_available = TRAY_ADDED.load(Ordering::Relaxed);
             unsafe {
-                let clipboard_window = CLIPBOARD_WINDOW.load(Ordering::Relaxed);
-                if clipboard_window != 0 {
-                    ShowWindow(clipboard_window as Hwnd, SW_HIDE);
-                }
                 if tray_available {
                     ShowWindow(hwnd, SW_HIDE);
                     show_tray_balloon(
@@ -1665,7 +856,7 @@ pub fn run(ui: SharedUiState) -> Result<(), String> {
             left: 0,
             top: 0,
             right: s(660),
-            bottom: s(590),
+            bottom: s(540),
         };
         AdjustWindowRectEx(&mut rect, style, 0, 0);
         let window_width = rect.right - rect.left;
@@ -1835,49 +1026,6 @@ pub fn run(ui: SharedUiState) -> Result<(), String> {
             s(22),
             font_small,
         );
-        make_button(
-            instance,
-            hwnd,
-            "共享剪贴板设置与容器…",
-            ID_CLIPBOARD_OPEN,
-            left,
-            s(510),
-            s(300),
-            s(38),
-            font_button,
-            false,
-        );
-        let clipboard_status = make_label(
-            instance,
-            hwnd,
-            "共享剪贴板：未启用",
-            s(342),
-            s(514),
-            s(290),
-            s(44),
-            font_small,
-        );
-        MAIN_CLIPBOARD_STATUS_LABEL.store(clipboard_status as isize, Ordering::Relaxed);
-
-        match create_clipboard_window(
-            instance,
-            hwnd,
-            font_title,
-            font_body,
-            font_body_bold,
-            font_small,
-            font_button,
-            scale,
-        ) {
-            Ok(window) => {
-                CLIPBOARD_WINDOW.store(window as isize, Ordering::Relaxed);
-            }
-            Err(error) => {
-                eprintln!("[gui] {error}");
-                show_error(&format!("无法创建共享剪贴板窗口：\n{error}"));
-            }
-        }
-
         let tray_icon = if app_icon_small.is_null() {
             app_icon_big
         } else {

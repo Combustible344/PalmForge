@@ -1,7 +1,6 @@
 #![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
 
 mod audio;
-mod clipboard_runtime;
 mod gui;
 
 use std::collections::HashSet;
@@ -118,10 +117,8 @@ OPTIONS:
     -h, --help                Print this help
 
 The phone can auto-detect this host on the same LAN, or enter the printed IP and port
-manually. No pairing code. This is a local prototype: plaintext TCP, no authentication.
-Clipboard sync is an optional independent module; configure its broker address,
-room and on/off switch from the host control window. Headless mode uses the saved
-clipboard settings from %LOCALAPPDATA%\\PalmForge\\host-settings.json."
+manually. No pairing code. This is a local prototype: plaintext TCP, no authentication,
+input and microphone only."
     );
 }
 
@@ -239,7 +236,6 @@ fn main() {
     }
     println!();
     start_discovery(config.discovery_port, config.port);
-    clipboard_runtime::init();
 
     let ui_state: SharedUiState = Arc::new(Mutex::new(UiState {
         ip: ip.clone(),
@@ -587,7 +583,7 @@ fn parse_down(value: &str) -> Result<bool, String> {
     }
 }
 
-pub(crate) fn decode_hex(input: &str) -> Result<Vec<u8>, String> {
+fn decode_hex(input: &str) -> Result<Vec<u8>, String> {
     if !input.is_ascii() || input.len() % 2 != 0 {
         return Err("invalid hex text".into());
     }
@@ -803,5 +799,4 @@ mod tests {
         assert!(!reply.contains('\r'));
         assert!(!reply.contains('\n'));
     }
-
 }
