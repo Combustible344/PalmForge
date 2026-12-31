@@ -856,7 +856,7 @@ pub fn run(ui: SharedUiState) -> Result<(), String> {
             left: 0,
             top: 0,
             right: s(660),
-            bottom: s(512),
+            bottom: s(540),
         };
         AdjustWindowRectEx(&mut rect, style, 0, 0);
         let window_width = rect.right - rect.left;
@@ -1022,6 +1022,16 @@ pub fn run(ui: SharedUiState) -> Result<(), String> {
             "关闭窗口会隐藏到系统托盘；右键托盘图标可退出程序。",
             left,
             s(478),
+            content_width,
+            s(22),
+            font_small,
+        );
+        make_label(
+            instance,
+            hwnd,
+            "剪贴板同步：需要独立的系统输入法，当前版本暂未实现。",
+            left,
+            s(506),
             content_width,
             s(22),
             font_small,

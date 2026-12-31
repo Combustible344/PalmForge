@@ -11,8 +11,10 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 const DEFAULT_PORT: u16 = 47800;
+const DEFAULT_DISCOVERY_PORT: u16 = 47801;
 const DEFAULT_SENSITIVITY: f32 = 1.4;
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(15);
+const DISCOVERY_REQUEST: &[u8] = b"PALMFORGE_DISCOVER_V1";
 
 pub struct UiState {
     pub ip: String,
@@ -27,6 +29,7 @@ pub type SharedUiState = Arc<Mutex<UiState>>;
 #[derive(Clone)]
 struct Config {
     port: u16,
+    discovery_port: u16,
     sensitivity: f32,
     dry_run: bool,
     mic_device: Option<String>,
@@ -36,6 +39,7 @@ struct Config {
 impl Config {
     fn parse() -> Result<Self, String> {
         let mut port = DEFAULT_PORT;
+        let mut discovery_port = DEFAULT_DISCOVERY_PORT;
         let mut sensitivity = DEFAULT_SENSITIVITY;
         let mut dry_run = false;
         let mut mic_device = None;
@@ -58,6 +62,13 @@ impl Config {
                         .parse()
                         .map_err(|_| "--sensitivity must be a number")?;
                 }
+                "--discovery-port" => {
+                    discovery_port = args
+                        .next()
+                        .ok_or("--discovery-port requires a value")?
+                        .parse()
+                        .map_err(|_| "--discovery-port must be a number (0 disables it)")?;
+                }
                 "--dry-run" => dry_run = true,
                 "--headless" => headless = true,
                 "--mic-device" => {
@@ -77,6 +88,7 @@ impl Config {
 
         Ok(Self {
             port,
+            discovery_port,
             sensitivity,
             dry_run,
             mic_device,
@@ -95,6 +107,8 @@ USAGE:
 
 OPTIONS:
     --port <PORT>             TCP listen port (default: {DEFAULT_PORT})
+    --discovery-port <PORT>   UDP LAN auto-discovery port (default: {DEFAULT_DISCOVERY_PORT};
+                              0 disables discovery)
     --sensitivity <FACTOR>    Mouse movement multiplier (default: {DEFAULT_SENSITIVITY})
     --mic-device <NAME>       Phone-mic playback device substring (default: CABLE Input if found,
                               otherwise Windows default output)
@@ -102,8 +116,9 @@ OPTIONS:
     --headless                Run the server in the console without the control window
     -h, --help                Print this help
 
-The phone must be on the same LAN and enter the printed IP and port. No pairing code.
-This is a local prototype: plaintext TCP, no authentication, input only."
+The phone can auto-detect this host on the same LAN, or enter the printed IP and port
+manually. No pairing code. This is a local prototype: plaintext TCP, no authentication,
+input and microphone only; clipboard sync is not implemented."
     );
 }
 
@@ -114,6 +129,61 @@ fn local_ipv4() -> Option<Ipv4Addr> {
         std::net::SocketAddr::V4(addr) => Some(*addr.ip()),
         std::net::SocketAddr::V6(_) => None,
     }
+}
+
+fn local_host_name() -> String {
+    let raw = std::env::var("COMPUTERNAME")
+        .or_else(|_| std::env::var("HOSTNAME"))
+        .unwrap_or_else(|_| "PalmForge PC".to_string());
+    let cleaned: String = raw
+        .chars()
+        .map(|character| if character.is_control() { ' ' } else { character })
+        .collect();
+    let cleaned = cleaned.trim();
+    if cleaned.is_empty() {
+        "PalmForge PC".to_string()
+    } else {
+        cleaned.chars().take(64).collect()
+    }
+}
+
+fn discovery_reply(tcp_port: u16) -> String {
+    format!("PALMFORGE_HOST_V1 {tcp_port} {}", local_host_name())
+}
+
+fn start_discovery(port: u16, tcp_port: u16) {
+    if port == 0 {
+        println!("Discovery: disabled");
+        return;
+    }
+    let socket = match UdpSocket::bind(("0.0.0.0", port)) {
+        Ok(socket) => socket,
+        Err(err) => {
+            eprintln!(
+                "warning: cannot listen for UDP LAN discovery on port {port} ({err}); \
+                 the phone can still connect with a manually entered address."
+            );
+            return;
+        }
+    };
+    let reply = discovery_reply(tcp_port);
+    println!("Discovery: UDP {port} (LAN auto-detect enabled)");
+    std::thread::spawn(move || {
+        let mut buffer = [0u8; 256];
+        loop {
+            match socket.recv_from(&mut buffer) {
+                Ok((length, peer)) => {
+                    if &buffer[..length] == DISCOVERY_REQUEST {
+                        let _ = socket.send_to(reply.as_bytes(), peer);
+                    }
+                }
+                Err(err) => {
+                    eprintln!("discovery receive error: {err}");
+                    std::thread::sleep(Duration::from_millis(200));
+                }
+            }
+        }
+    });
 }
 
 fn main() {
@@ -158,7 +228,14 @@ fn main() {
         "If the phone cannot connect, allow TCP port {} for this program on Private networks.",
         config.port
     );
+    if config.discovery_port != 0 {
+        println!(
+            "For LAN auto-detect, allow UDP port {} for this program on Private networks.",
+            config.discovery_port
+        );
+    }
     println!();
+    start_discovery(config.discovery_port, config.port);
 
     let ui_state: SharedUiState = Arc::new(Mutex::new(UiState {
         ip: ip.clone(),
@@ -705,4 +782,21 @@ mod win {
     pub fn wheel(_ticks: i32) {}
     pub fn key(_vk: u16, _down: bool) {}
     pub fn text(_text: &str) {}
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn discovery_reply_matches_android_wire_format() {
+        let reply = discovery_reply(47800);
+        let parts: Vec<&str> = reply.splitn(3, ' ').collect();
+        assert_eq!(parts.len(), 3, "reply must be PREFIX PORT HOST");
+        assert_eq!(parts[0], "PALMFORGE_HOST_V1");
+        assert_eq!(parts[1], "47800");
+        assert!(!parts[2].is_empty());
+        assert!(!reply.contains('\r'));
+        assert!(!reply.contains('\n'));
+    }
 }

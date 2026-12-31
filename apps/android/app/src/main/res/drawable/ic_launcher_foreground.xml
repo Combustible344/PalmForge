@@ -1,0 +1,33 @@
+<?xml version="1.0" encoding="utf-8"?>
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="108"
+    android:viewportHeight="108">
+    <!-- Microphone capsule -->
+    <path
+        android:fillColor="#FFFFFF"
+        android:pathData="M54,27C59.52,27 64,31.48 64,37L64,49C64,54.52 59.52,59 54,59C48.48,59 44,54.52 44,49L44,37C44,31.48 48.48,27 54,27Z" />
+    <!-- Microphone cradle -->
+    <path
+        android:fillColor="#00000000"
+        android:pathData="M38,50L38,56C38,65.5 45.2,72 54,72C62.8,72 70,65.5 70,56L70,50"
+        android:strokeColor="#FFFFFF"
+        android:strokeLineCap="round"
+        android:strokeLineJoin="round"
+        android:strokeWidth="4.2" />
+    <!-- Stem -->
+    <path
+        android:fillColor="#00000000"
+        android:pathData="M54,72L54,82"
+        android:strokeColor="#FFFFFF"
+        android:strokeLineCap="round"
+        android:strokeWidth="4.2" />
+    <!-- Foot -->
+    <path
+        android:fillColor="#00000000"
+        android:pathData="M44,83L64,83"
+        android:strokeColor="#FFFFFF"
+        android:strokeLineCap="round"
+        android:strokeWidth="4.2" />
+</vector>

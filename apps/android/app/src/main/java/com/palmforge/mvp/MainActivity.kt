@@ -41,6 +41,7 @@ import kotlin.math.roundToInt
 class MainActivity : Activity() {
     private lateinit var prefs: SharedPreferences
     private lateinit var network: NetworkClient
+    private val discovery = LanDiscovery()
 
     private lateinit var statusView: TextView
     private lateinit var connectOverlay: FrameLayout
@@ -48,6 +49,11 @@ class MainActivity : Activity() {
     private lateinit var portInput: EditText
     private lateinit var connectButton: Button
     private lateinit var connectMessage: TextView
+    private lateinit var discoveryStatus: TextView
+    private lateinit var discoveryList: LinearLayout
+    private lateinit var discoveryRefresh: Button
+    private var discoveredHosts: List<LanDiscovery.FoundHost> = emptyList()
+    private var autoConnectOnDiscovery = false
 
     private lateinit var settingsOverlay: FrameLayout
     private lateinit var speedValue: TextView
@@ -177,7 +183,7 @@ class MainActivity : Activity() {
             connectOverlay.visibility = View.GONE
             beginConnect(savedHost, savedPort)
         } else {
-            showConnectOverlay("")
+            showConnectOverlay("", autoConnectWhenFound = true)
         }
     }
 
@@ -199,6 +205,7 @@ class MainActivity : Activity() {
 
     override fun onDestroy() {
         stopMic(false)
+        discovery.cancel()
         network.disconnect()
         window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
         super.onDestroy()
@@ -208,8 +215,7 @@ class MainActivity : Activity() {
     override fun onBackPressed() {
         when {
             ::connectOverlay.isInitialized && connectOverlay.visibility == View.VISIBLE -> {
-                connectOverlay.visibility = View.GONE
-                hideIme()
+                closeConnectOverlay()
             }
 
             ::keyboardOverlay.isInitialized && keyboardOverlay.visibility == View.VISIBLE -> {
@@ -523,6 +529,29 @@ class MainActivity : Activity() {
             LinearLayout.LayoutParams(MATCH, WRAP).apply { topMargin = dp(4) }
         )
 
+        val connectionRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+        }
+        connectionRow.addView(
+            settingLabel("切换电脑"),
+            LinearLayout.LayoutParams(0, WRAP, 1f)
+        )
+        val switchHostButton = makeActionButton("搜索 / 切换主机", COLOR_GREEN_DARK, 13f)
+        switchHostButton.setOnClickListener {
+            settingsOverlay.visibility = View.GONE
+            hideIme()
+            showConnectOverlay("")
+        }
+        connectionRow.addView(
+            switchHostButton,
+            LinearLayout.LayoutParams(WRAP, dp(38)).apply { leftMargin = dp(8) }
+        )
+        card.addView(
+            connectionRow,
+            LinearLayout.LayoutParams(MATCH, WRAP).apply { topMargin = dp(20) }
+        )
+
         // Keep the settings card scrollable when extra rows are added or the
         // phone is in landscape, where the available height is much smaller.
         val cardScroll = ScrollView(this).apply {
@@ -689,9 +718,43 @@ class MainActivity : Activity() {
         val overlay = createOverlay()
         val card = makeCard()
         card.addView(buildModalHeader("连接电脑", "关闭连接窗口") {
-            overlay.visibility = View.GONE
-            hideIme()
+            closeConnectOverlay()
         })
+
+        val discoveryHeader = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+        }
+        discoveryStatus = TextView(this).apply {
+            text = "正在搜索局域网中的电脑…"
+            textSize = 13f
+            setTextColor(COLOR_INSTRUCTION)
+            setLineSpacing(dp(3).toFloat(), 1f)
+        }
+        discoveryHeader.addView(discoveryStatus, LinearLayout.LayoutParams(0, WRAP, 1f))
+        discoveryRefresh = makeActionButton("重新搜索", COLOR_GREEN_DARK, 12f)
+        discoveryRefresh.setOnClickListener {
+            startDiscovery()
+        }
+        discoveryHeader.addView(
+            discoveryRefresh,
+            LinearLayout.LayoutParams(WRAP, dp(34)).apply { leftMargin = dp(8) }
+        )
+        card.addView(
+            discoveryHeader,
+            LinearLayout.LayoutParams(MATCH, WRAP).apply { topMargin = dp(18) }
+        )
+
+        discoveryList = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+        }
+        card.addView(discoveryList, LinearLayout.LayoutParams(MATCH, WRAP))
+
+        card.addView(TextView(this).apply {
+            text = "或手动指定电脑"
+            textSize = 13f
+            setTextColor(COLOR_HINT)
+        }, LinearLayout.LayoutParams(MATCH, WRAP).apply { topMargin = dp(18) })
 
         hostInput = makeTextField(
             "电脑 IP，例如 192.168.1.10",
@@ -707,7 +770,7 @@ class MainActivity : Activity() {
         )
         card.addView(
             hostInput,
-            LinearLayout.LayoutParams(MATCH, dp(46)).apply { topMargin = dp(20) }
+            LinearLayout.LayoutParams(MATCH, dp(46)).apply { topMargin = dp(8) }
         )
         card.addView(
             portInput,
@@ -733,14 +796,19 @@ class MainActivity : Activity() {
         )
 
         card.addView(TextView(this).apply {
-            text = "同一 Wi-Fi 请填写主机窗口显示的 IP；USB 调试可先执行 " +
-                "adb reverse tcp:47800 tcp:47800，再填 127.0.0.1。"
+            text = "同一 Wi-Fi 会自动搜索主机；没搜到时可手动填写主机窗口里的 IP。" +
+                "USB 调试请先执行 adb reverse tcp:47800 tcp:47800，再填 127.0.0.1。"
             textSize = 12f
             setTextColor(COLOR_INSTRUCTION)
             setLineSpacing(dp(3).toFloat(), 1f)
         }, LinearLayout.LayoutParams(MATCH, WRAP).apply { topMargin = dp(14) })
 
-        overlay.addView(card, modalCardParams(WRAP))
+        val cardScroll = ScrollView(this).apply {
+            isFillViewport = false
+            clipToPadding = false
+        }
+        cardScroll.addView(card, FrameLayout.LayoutParams(MATCH, WRAP))
+        overlay.addView(cardScroll, modalCardParams(WRAP))
         return overlay
     }
 
@@ -963,7 +1031,10 @@ class MainActivity : Activity() {
         hideIme()
     }
 
-    private fun showConnectOverlay(message: String) {
+    private fun showConnectOverlay(
+        message: String,
+        autoConnectWhenFound: Boolean = false
+    ) {
         if (message.isNotBlank()) {
             connectMessage.text = message
             connectMessage.visibility = View.VISIBLE
@@ -973,9 +1044,106 @@ class MainActivity : Activity() {
         connectButton.isEnabled = true
         connectOverlay.visibility = View.VISIBLE
         connectOverlay.bringToFront()
+        autoConnectOnDiscovery = autoConnectWhenFound
+        startDiscovery()
+    }
+
+    private fun closeConnectOverlay() {
+        discovery.cancel()
+        connectOverlay.visibility = View.GONE
+        hideIme()
+    }
+
+    private fun startDiscovery() {
+        if (!::discoveryStatus.isInitialized) return
+        discoveredHosts = emptyList()
+        discoveryList.removeAllViews()
+        discoveryStatus.text = "正在搜索局域网中的电脑…"
+        discoveryStatus.setTextColor(COLOR_INSTRUCTION)
+        discoveryRefresh.isEnabled = false
+        discovery.start(object : LanDiscovery.Listener {
+            override fun onStarted() {
+                if (connectOverlay.visibility == View.VISIBLE) {
+                    discoveryStatus.text = "正在搜索局域网中的电脑…"
+                }
+            }
+
+            override fun onFound(hosts: List<LanDiscovery.FoundHost>) {
+                discoveredHosts = hosts
+                renderDiscoveredHosts()
+                discoveryStatus.text = "发现 ${hosts.size} 台电脑，点击即可连接"
+                discoveryStatus.setTextColor(COLOR_GREEN)
+            }
+
+            override fun onFinished(hosts: List<LanDiscovery.FoundHost>, error: String?) {
+                discoveredHosts = hosts
+                renderDiscoveredHosts()
+                discoveryRefresh.isEnabled = true
+                when {
+                    hosts.isNotEmpty() -> {
+                        discoveryStatus.text = "发现 ${hosts.size} 台电脑，点击即可连接"
+                        discoveryStatus.setTextColor(COLOR_GREEN)
+                    }
+
+                    error != null -> {
+                        discoveryStatus.text = "$error\n可手动填写电脑地址"
+                        discoveryStatus.setTextColor(COLOR_ACTIVE)
+                    }
+
+                    else -> {
+                        discoveryStatus.text =
+                            "未发现局域网电脑；请确认手机与电脑在同一 Wi-Fi，或手动填写地址"
+                        discoveryStatus.setTextColor(COLOR_INSTRUCTION)
+                    }
+                }
+                val shouldAutoConnect = hosts.size == 1 &&
+                    autoConnectOnDiscovery &&
+                    connectOverlay.visibility == View.VISIBLE &&
+                    !connecting
+                autoConnectOnDiscovery = false
+                if (shouldAutoConnect) {
+                    selectDiscoveredHost(hosts.first())
+                }
+            }
+        })
+    }
+
+    private fun renderDiscoveredHosts() {
+        if (!::discoveryList.isInitialized) return
+        discoveryList.removeAllViews()
+        for (host in discoveredHosts) {
+            val button = Button(this).apply {
+                isAllCaps = false
+                text = "${host.name} · ${host.address}:${host.port}"
+                textSize = 14f
+                setTextColor(Color.WHITE)
+                gravity = Gravity.START or Gravity.CENTER_VERTICAL
+                background = rounded(COLOR_FIELD, 8f, COLOR_FIELD_BORDER, 1f)
+                stateListAnimator = null
+                minimumHeight = 0
+                minHeight = 0
+                setPadding(dp(12), dp(9), dp(12), dp(9))
+                contentDescription = "连接 ${host.name}，${host.address}，端口 ${host.port}"
+                setOnClickListener { selectDiscoveredHost(host) }
+            }
+            discoveryList.addView(
+                button,
+                LinearLayout.LayoutParams(MATCH, WRAP).apply { topMargin = dp(8) }
+            )
+        }
+    }
+
+    private fun selectDiscoveredHost(host: LanDiscovery.FoundHost) {
+        hostInput.setText(host.address)
+        portInput.setText(host.port.toString())
+        connectMessage.visibility = View.GONE
+        hideIme()
+        discovery.cancel()
+        connectToHost()
     }
 
     private fun beginConnect(host: String, port: Int) {
+        discovery.cancel()
         connected = false
         connecting = true
         dragActive = false
